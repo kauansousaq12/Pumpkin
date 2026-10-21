@@ -277,6 +277,14 @@ where
 /// and the value is a vector of dynamic event handlers.
 pub type HandlerMap = HashMap<&'static str, Vec<Arc<dyn DynEventHandler>>>;
 
+/// Inserts `handler` so the list stays in call order: from `Lowest` to `Highest`
+/// priority, and in registration order within one priority.
+fn insert_handler(handlers: &mut Vec<Arc<dyn DynEventHandler>>, handler: Arc<dyn DynEventHandler>) {
+    // `EventPriority` derives `Highest < Lowest`, so the list is sorted descending.
+    let index = handlers.partition_point(|h| h.get_priority() >= handler.get_priority());
+    handlers.insert(index, handler);
+}
+
 /// Plugin loading state
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginState {
@@ -2405,10 +2413,7 @@ impl PluginManager {
                 return Arc::clone(handlers);
             }
             let mut new_handlers = (**handlers).clone();
-            new_handlers
-                .entry(event_type)
-                .or_default()
-                .push(handler.clone());
+            insert_handler(new_handlers.entry(event_type).or_default(), handler.clone());
             Arc::new(new_handlers)
         });
     }
