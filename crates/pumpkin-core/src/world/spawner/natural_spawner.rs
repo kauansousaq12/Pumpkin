@@ -5,7 +5,6 @@ use crate::entity::r#type::{check_spawn_rules, from_type};
 use crate::plugin::api::events::entity::creature_spawn::{CreatureSpawnEvent, CreatureSpawnReason};
 use crate::world::World;
 use crate::world::border::Worldborder;
-use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use pumpkin_data::biome::Spawner;
 use pumpkin_data::block_properties::CampfireLikeProperties;
@@ -447,7 +446,7 @@ impl SpawnState {
 
     pub fn new(
         chunk_count: i32,
-        entities: &ArcSwap<Vec<Arc<dyn EntityBase>>>,
+        entities: &crate::world::entity_list::EntityList,
         world: &World,
     ) -> Self {
         Self::counting(
@@ -461,7 +460,7 @@ impl SpawnState {
     /// Counts the mobs against the players `local_mob_cap` knows.
     fn counting(
         chunk_count: i32,
-        entities: &ArcSwap<Vec<Arc<dyn EntityBase>>>,
+        entities: &crate::world::entity_list::EntityList,
         world: &World,
         local_mob_cap: LocalMobCapCalculator,
     ) -> Self {
@@ -1524,7 +1523,8 @@ mod tests {
             &world,
             Uuid::new_v4(),
         );
-        let entities = ArcSwap::from_pointee(vec![entity]);
+        let entities = crate::world::entity_list::EntityList::new();
+        entities.store(Arc::new(vec![entity]));
 
         let state = SpawnState::new(289, &entities, &world);
 
@@ -1606,7 +1606,8 @@ mod tests {
             &world,
             Uuid::new_v4(),
         );
-        let entities = ArcSwap::from_pointee(vec![mob]);
+        let entities = crate::world::entity_list::EntityList::new();
+        entities.store(Arc::new(vec![mob]));
         // Vanilla 26.4 BiomeManager with seed 0 selects quart (-1, 16, 0).
         let chunk = ChunkData::empty_sync(-1, 0);
         chunk
