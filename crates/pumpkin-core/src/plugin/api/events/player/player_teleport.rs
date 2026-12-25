@@ -3,6 +3,7 @@ use pumpkin_util::math::vector3::Vector3;
 use std::sync::Arc;
 
 use crate::entity::player::Player;
+use crate::world::World;
 
 use super::PlayerEvent;
 
@@ -47,6 +48,10 @@ pub struct PlayerTeleportEvent {
     /// The position to which the player teleported.
     pub to: Vector3<f64>,
 
+    /// The world `to` is in. The player is still in the old one while the event runs.
+    /// Read only: changing it does nothing.
+    pub to_world: Arc<World>,
+
     /// The yaw the player ends up with. `None` keeps the player's own view.
     pub yaw: Option<f32>,
 
@@ -74,6 +79,7 @@ impl PlayerTeleportEvent {
         player: Arc<Player>,
         from: Vector3<f64>,
         to: Vector3<f64>,
+        to_world: Arc<World>,
         yaw: Option<f32>,
         pitch: Option<f32>,
         cause: TeleportCause,
@@ -82,6 +88,7 @@ impl PlayerTeleportEvent {
             player,
             from,
             to,
+            to_world,
             yaw,
             pitch,
             cause,

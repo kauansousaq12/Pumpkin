@@ -416,6 +416,7 @@ impl ToFromWasmEvent
         Self::Wit {
             target_world,
             entity_id: self.entity_id,
+            entity_type: self.entity_type.clone(),
             position: to_wasm_position(self.position),
             yield_rate: self.yield_rate,
             affected_blocks: self
@@ -432,6 +433,7 @@ impl ToFromWasmEvent
         Self {
             world: consume_world(state, &data.target_world),
             entity_id: data.entity_id,
+            entity_type: data.entity_type,
             position: pumpkin_util::math::vector3::Vector3::new(
                 data.position.0,
                 data.position.1,

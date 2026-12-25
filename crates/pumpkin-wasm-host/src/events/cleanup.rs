@@ -90,6 +90,7 @@ impl CleanupEvent for wit_event::PlayerMoveEvent {
 impl CleanupEvent for wit_event::PlayerTeleportEvent {
     fn cleanup_event(&self, state: &mut PluginHostState) {
         cleanup_player(state, &self.player);
+        cleanup_world(state, &self.to_world);
     }
 }
 

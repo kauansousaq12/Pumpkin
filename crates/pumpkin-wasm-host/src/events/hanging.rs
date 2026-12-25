@@ -1,3 +1,4 @@
+use crate::pumpkin::plugin::event::HangingBreakReason as WitReason;
 use crate::state::PluginHostState;
 use crate::{
     events::{CleanupEvent, ToFromWasmEvent, to_wasm_block_position},
@@ -6,6 +7,7 @@ use crate::{
         HangingBreakEvent as HangingBreakEventData, HangingPlaceEvent as HangingPlaceEventData,
     },
 };
+use pumpkin_core::plugin::api::events::hanging::hanging_break::HangingBreakReason;
 use pumpkin_core::plugin::hanging::{
     hanging_break::HangingBreakEvent, hanging_break_by_entity::HangingBreakByEntityEvent,
     hanging_place::HangingPlaceEvent,
@@ -21,6 +23,12 @@ impl ToFromWasmEvent for HangingBreakEvent {
             target_world,
             entity_id: self.entity.get_entity().entity_id,
             remover_entity_id: self.remover.as_ref().map(|r| r.get_entity().entity_id),
+            reason: match self.reason {
+                HangingBreakReason::Support => WitReason::Support,
+                HangingBreakReason::Explosion => WitReason::Explosion,
+                HangingBreakReason::Entity => WitReason::Entity,
+                HangingBreakReason::Other => WitReason::Other,
+            },
             cancelled: self.cancelled,
         }
     }
@@ -46,9 +54,6 @@ impl ToFromWasmEvent for HangingBreakByEntityEvent {
             target_world,
             entity_id: self.entity.get_entity().entity_id,
             remover_entity_id: self.remover.get_entity().entity_id,
-            shooter_uuid: self.shooter_uuid.as_ref().map(
-                <crate::bindings::pumpkin::plugin::uuid::Uuid as crate::uuid::UuidExt>::to_wit,
-            ),
             cancelled: self.cancelled,
         }
     }
