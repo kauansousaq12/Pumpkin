@@ -1941,8 +1941,7 @@ impl World {
                 let peaceful = self.level_info.load().difficulty == Difficulty::Peaceful;
                 for entity in &tickable {
                     let base = entity.get_entity();
-                    if base.has_vehicle()
-                        || base.entity_type == &EntityType::MINECART
+                    if base.entity_type == &EntityType::MINECART
                         || base.entity_type == &EntityType::COMMAND_BLOCK_MINECART
                         || (peaceful && despawns_in_peaceful(entity.as_ref()))
                     {
@@ -2741,14 +2740,33 @@ impl World {
                 let v: Vec<f64> = perf::PERF
                     .iter()
                     .enumerate()
-                    .map(|(i, a)| {
-                        a.swap(0, Relaxed) as f64 / 200.0 / if i < 8 { 1e6 } else { 1.0 }
-                    })
+                    .map(|(i, a)| a.swap(0, Relaxed) as f64 / 200.0 / if i < 8 { 1e6 } else { 1.0 })
                     .collect();
                 tracing::info!(
                     "SPAWNPERF spawn_mobs={spawn_mobs} total={:.3} state={:.3} loop={:.3} cap={:.3} pos={:.3} attempt={:.3} others={:.3} weather={:.3} chunks={:.0} near={:.0} attempts={:.1} categories={:.2}",
-                    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]
+                    v[0],
+                    v[1],
+                    v[2],
+                    v[3],
+                    v[4],
+                    v[5],
+                    v[6],
+                    v[7],
+                    v[8],
+                    v[9],
+                    v[10],
+                    v[11]
                 );
+                // Per tick: the `us_` entries are microseconds, the rest are counts.
+                let why: Vec<String> = natural_spawner::WHY
+                    .iter()
+                    .zip(natural_spawner::WHY_NAMES)
+                    .map(|(a, name)| {
+                        let scale = if name.starts_with("us_") { 1e3 } else { 1.0 };
+                        format!("{name}={:.1}", a.swap(0, Relaxed) as f64 / 200.0 / scale)
+                    })
+                    .collect();
+                tracing::info!("SPAWNWHY {}", why.join(" "));
             }
         }
     }

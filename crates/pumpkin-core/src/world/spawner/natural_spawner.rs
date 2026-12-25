@@ -556,6 +556,41 @@ pub const P_CHUNKS_NEAR: usize = 9;
 pub const P_ATTEMPTS: usize = 10;
 pub const P_LIST: usize = 11;
 
+/// Temporary: where spawn attempts end. Counts per log window, times in nanoseconds.
+pub static WHY: [std::sync::atomic::AtomicU64; 18] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+pub const WHY_NAMES: [&str; 18] = [
+    "cap_local",
+    "start_solid",
+    "tries",
+    "distance",
+    "no_spawner",
+    "not_listed",
+    "position",
+    "rules",
+    "block_collision",
+    "entity_collision",
+    "potential",
+    "mob_rules",
+    "spawned",
+    "us_distance",
+    "us_pick",
+    "us_valid",
+    "us_create",
+    "cap_tested",
+];
+
+fn why(slot: usize) {
+    WHY[slot].fetch_add(1, Relaxed);
+}
+
+fn why_time<T>(slot: usize, work: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let result = work();
+    WHY[slot].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    result
+}
+
 pub fn perf_since(slot: usize, start: std::time::Instant) {
     PERF[slot].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
 }
@@ -582,6 +617,10 @@ pub fn spawn_for_chunk(
         let start = std::time::Instant::now();
         let can_spawn = spawn_state.can_spawn_for_category_local(world, category, chunk_pos);
         perf_since(P_CAP, start);
+        why(17);
+        if !can_spawn {
+            why(0);
+        }
         if can_spawn {
             let start = std::time::Instant::now();
             let random_pos = get_random_pos_within(world.min_y, &chunk_pos, chunk);
@@ -870,6 +909,7 @@ pub fn spawn_category_for_position(
     let y_start = pos.0.y;
     let state = world.get_block_state(&pos);
     if state.is_solid_block() {
+        why(1);
         return;
     }
 
@@ -892,24 +932,29 @@ pub fn spawn_category_for_position(
             let xx = f64::from(x) + 0.5;
             let zz = f64::from(z) + 0.5;
 
-            let nearest_player_distance_sq = spawn_state
-                .local_mob_cap_calculator
-                .nearest_player_distance_sq(world, xx, f64::from(y_start), zz);
+            why(2);
+            let right_distance = why_time(13, || {
+                spawn_state
+                    .local_mob_cap_calculator
+                    .nearest_player_distance_sq(world, xx, f64::from(y_start), zz)
+                    .filter(|&distance| {
+                        is_right_distance_to_player_and_spawn_point(
+                            world, &check_pos, chunk_pos, distance,
+                        )
+                    })
+            });
+            if right_distance.is_none() {
+                why(3);
+            }
 
-            if let Some(player_distance_sq) = nearest_player_distance_sq
-                && is_right_distance_to_player_and_spawn_point(
-                    world,
-                    &check_pos,
-                    chunk_pos,
-                    player_distance_sq,
-                )
-            {
+            if let Some(player_distance_sq) = right_distance {
                 let (spawner, entity_type) = if let Some(pair) = current_spawner {
                     pair
                 } else {
-                    let Some(spawner) =
+                    let Some(spawner) = why_time(14, || {
                         get_random_spawn_mob_at_with_rng(world, category, &check_pos, &mut rng)
-                    else {
+                    }) else {
+                        why(4);
                         break;
                     };
                     let name = spawner
@@ -925,16 +970,21 @@ pub fn spawn_category_for_position(
                     (spawner, entity_type)
                 };
 
-                if is_valid_spawn_position_for_type(
-                    world,
-                    &check_pos,
-                    category,
-                    entity_type,
-                    spawner,
-                    player_distance_sq,
-                    is_thundering,
-                ) && spawn_state.can_spawn(entity_type, &check_pos, world)
-                {
+                if why_time(15, || {
+                    is_valid_spawn_position_for_type(
+                        world,
+                        &check_pos,
+                        category,
+                        entity_type,
+                        spawner,
+                        player_distance_sq,
+                        is_thundering,
+                    ) && (spawn_state.can_spawn(entity_type, &check_pos, world) || {
+                        why(10);
+                        false
+                    })
+                }) {
+                    let create = std::time::Instant::now();
                     let spawn_pos_f64 = Vector3::new(xx, f64::from(y_start), zz);
                     let entity = from_type(entity_type, spawn_pos_f64, world, Uuid::new_v4());
                     entity
@@ -949,7 +999,11 @@ pub fn spawn_category_for_position(
                             && mob.check_spawn_obstruction(world.as_ref())
                     });
 
+                    if !is_valid_for_mob {
+                        why(11);
+                    }
                     if is_valid_for_mob {
+                        why(12);
                         group_data =
                             finalize_spawn(&entity, world, EntitySpawnReason::Natural, group_data);
                         cluster_size += 1;
@@ -959,6 +1013,7 @@ pub fn spawn_category_for_position(
                             .is_some_and(|mob| mob.is_max_group_size_reached(group_size));
                         entity.init_data_tracker();
                         world.spawn_entity_non_save(entity);
+                        WHY[16].fetch_add(create.elapsed().as_nanos() as u64, Relaxed);
                         if cluster_size >= entity_type.limit_per_chunk {
                             return;
                         }
@@ -1162,9 +1217,11 @@ pub fn is_valid_spawn_position_for_type(
         return false;
     }
     if !entity_type.summonable || !can_spawn_mob_at(world, category, spawner, block_pos) {
+        why(5);
         return false;
     }
     if !is_spawn_position_ok(world, block_pos, entity_type) {
+        why(6);
         return false;
     }
     if !check_spawn_rules(
@@ -1174,6 +1231,7 @@ pub fn is_valid_spawn_position_for_type(
         is_thundering,
         EntitySpawnReason::Natural,
     ) {
+        why(7);
         return false;
     }
     let spawn_bb = entity_type.get_spawn_bounding_box(
@@ -1181,7 +1239,15 @@ pub fn is_valid_spawn_position_for_type(
         f64::from(block_pos.0.y),
         f64::from(block_pos.0.z) + 0.5,
     );
-    world.is_space_empty(spawn_bb) && world.no_entity_collision(None, spawn_bb)
+    if !world.is_space_empty(spawn_bb) {
+        why(8);
+        return false;
+    }
+    let free = world.no_entity_collision(None, spawn_bb);
+    if !free {
+        why(9);
+    }
+    free
 }
 
 #[must_use]
