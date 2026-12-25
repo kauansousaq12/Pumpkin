@@ -81,6 +81,14 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
         })
     }
 
+    fn request_save_point(&mut self, _res: Resource<Server>) -> wasmtime::Result<u64> {
+        Ok(self.require_server()?.save_points.request())
+    }
+
+    fn last_save_point(&mut self, _res: Resource<Server>) -> wasmtime::Result<(u64, u64)> {
+        Ok(self.require_server()?.save_points.last())
+    }
+
     fn get_difficulty(&mut self, _res: Resource<Server>) -> wasmtime::Result<Difficulty> {
         let server = self.require_server()?;
 

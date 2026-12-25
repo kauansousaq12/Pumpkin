@@ -43,6 +43,10 @@ interface context {
         ///   handler may suspend
         register-event: func(handler-id: u32, event-type: event-type, event-priority: event-priority, blocking: bool);
 
+        /// Registers handlers for the start and the end of a save point. Kept out of
+        /// `event-type` so plugins built before save points still load.
+        register-save-point-handler: func(started-handler-id: u32, finished-handler-id: u32);
+
         /// Registers a new command.
         ///
         /// * `command`: The command definition.

@@ -624,6 +624,10 @@ impl PumpkinServer {
         tasks.close();
         tasks.wait().await;
 
+        // Players are gone and their leave events ran. Nothing changes the world after this
+        // point, and plugins still listen to it.
+        crate::server::save_point::SavePoints::run_last(&self.server).await;
+
         self.unload_plugins().await;
 
         info!("Starting save.");

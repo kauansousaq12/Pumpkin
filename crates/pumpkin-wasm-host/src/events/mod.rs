@@ -15,6 +15,9 @@ use crate::pumpkin::{
 };
 use crate::{plugin::WasmPlugin, state::PluginHostState};
 use pumpkin_core::plugin::events::player::PlayerTeleportEvent;
+use pumpkin_core::plugin::events::server::{
+    save_point_finished::SavePointFinishedEvent, save_point_started::SavePointStartedEvent,
+};
 use pumpkin_core::{
     entity::player::Player,
     plugin::{BoxFuture, DynEventHandler, EventPriority, Payload, QueuedEvent},
@@ -395,6 +398,20 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
         get_server_tick_end,
         set_server_tick_end
     );
+
+    fn get_save_point_started(
+        &mut self,
+        event: Resource<WasmEvent>,
+    ) -> wasmtime::Result<Result<<SavePointStartedEvent as ToFromWasmEvent>::Wit, ()>> {
+        get_event_inner::<SavePointStartedEvent>(self, &event)
+    }
+
+    fn get_save_point_finished(
+        &mut self,
+        event: Resource<WasmEvent>,
+    ) -> wasmtime::Result<Result<<SavePointFinishedEvent as ToFromWasmEvent>::Wit, ()>> {
+        get_event_inner::<SavePointFinishedEvent>(self, &event)
+    }
     impl_event_getter_setter!(
         pumpkin_core::plugin::events::server::tab_complete::TabCompleteEvent,
         get_tab_complete,

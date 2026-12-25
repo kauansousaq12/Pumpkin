@@ -2280,7 +2280,9 @@ impl World {
             if self.level.autosave_ticks > 0 && self.level.save_enabled.load(Relaxed) {
                 let autosave = self.level.autosave_ticks as i64;
                 if autosave > 0 && level_time.world_age % autosave == 0 {
-                    self.level.should_save.store(true, Relaxed);
+                    if let Some(server) = self.server.upgrade() {
+                        server.save_points.request();
+                    }
                     self.level.level_channel.notify();
                     if self.dragon_fight.is_some() {
                         let world = self.clone();
@@ -7036,6 +7038,14 @@ impl World {
         .map_err(|err| format!("Dimension save task failed: {err}"))?
     }
 
+    /// Copies the entities and dirty chunks of this dimension for a save point. Nothing may
+    /// tick the world meanwhile. Returns what [`Level::commit_save_point`] takes.
+    pub(crate) async fn copy_for_save_point(&self) -> Result<Vec<Vector2<i32>>, String> {
+        let _unloads = self.level.hold_unloads();
+        self.snapshot_entities(true, &[]).await?;
+        Ok(self.level.copy_for_save_point())
+    }
+
     pub async fn save(&self) -> Result<(), String> {
         self.save_forced_chunks().await;
         let result = self.save_dimension_data(true).await;
@@ -7078,9 +7088,10 @@ impl World {
             }
         };
 
-        self.level
-            .should_save
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Chunks only reach the disk through a save point, so it never runs ahead of one.
+        if let Some(server) = self.server.upgrade() {
+            server.save_points.request();
+        }
         self.level.level_channel.notify();
 
         if let Err(err) = &custom_result {

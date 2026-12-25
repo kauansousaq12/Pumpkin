@@ -71,6 +71,7 @@ pub mod enchantment;
 mod key_store;
 pub mod perf_profiler;
 pub mod recipe;
+pub mod save_point;
 pub mod scheduler;
 pub mod seasonal_events;
 pub mod server_test_manager;
@@ -212,6 +213,7 @@ pub struct Server {
     #[cfg(test)]
     pub compute_pool: std::sync::LazyLock<Arc<rayon::ThreadPool>>,
     pub management_hub: Arc<crate::net::management::hub::ManagementHub>,
+    pub save_points: save_point::SavePoints,
     /// Cancelled when this server should stop. A child of [`crate::STOP_INTERRUPT`], so a
     /// process-wide stop reaches it, while an integrated server can stop without ending the
     /// process.
@@ -259,6 +261,7 @@ impl Server {
         );
 
         let world_path = basic_config.get_world_path();
+        let save_points = save_point::SavePoints::new(world_path.clone());
 
         let block_registry = super::block::registry::default_registry();
 
@@ -470,6 +473,7 @@ impl Server {
             world_info_writer: Arc::new(AnvilLevelInfo),
             level_info,
             management_hub,
+            save_points,
             available_update: std::sync::OnceLock::new(),
         };
         let server = Arc::new(server);

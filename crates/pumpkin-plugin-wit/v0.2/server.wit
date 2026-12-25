@@ -197,6 +197,13 @@ interface server {
         /// Fields are returned only if the plugin has the corresponding permissions.
         get-sys-info: func() -> sys-info;
 
+        /// Asks for a save point and returns its number. Requests made together, or less than
+        /// 5 seconds after the last point, share one.
+        request-save-point: func() -> u64;
+
+        /// Number and nonce of the last save point on disk, `(0, 0)` before the first.
+        last-save-point: func() -> tuple<u64, u64>;
+
         /// Returns the current difficulty level of the server.
         get-difficulty: func() -> difficulty;
 
