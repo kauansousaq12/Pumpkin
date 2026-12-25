@@ -82,7 +82,7 @@ pub struct PoiChunkData {
 }
 
 /// POI data for a single region (32x32 chunks) using MCA format
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PoiRegion {
     /// Entries indexed by section, then by block position
     sections: FxHashMap<SectionPos, FxHashMap<(i32, i32, i32), PoiEntry>>,
@@ -522,6 +522,20 @@ fn sections_at_distance(section: SectionPos, distance: i32) -> Vec<SectionPos> {
         }
     }
     result
+}
+
+/// A changed region as it was when copied.
+pub struct PoiRegionCopy {
+    key: (i32, i32),
+    path: PathBuf,
+    region: PoiRegion,
+}
+
+impl PoiRegionCopy {
+    /// Writes and syncs the region file.
+    pub fn write(&mut self) -> std::io::Result<()> {
+        self.region.save(&self.path)
+    }
 }
 
 /// Region-based POI storage using MCA format
@@ -987,6 +1001,32 @@ impl PoiStorage {
             info!("Saved {saved} POI region(s)");
         }
         Ok(())
+    }
+
+    /// Copies the changed regions and marks them clean, so they can be written without
+    /// holding the storage.
+    pub fn take_dirty(&mut self) -> Vec<PoiRegionCopy> {
+        let folder = &self.folder;
+        self.regions
+            .iter_mut()
+            .filter(|(_, region)| region.is_dirty())
+            .map(|(&(rx, rz), region)| {
+                let copy = PoiRegionCopy {
+                    key: (rx, rz),
+                    path: folder.join(format!("r.{rx}.{rz}.mca")),
+                    region: region.clone(),
+                };
+                region.mark_clean();
+                copy
+            })
+            .collect()
+    }
+
+    /// A copy that did not reach the disk: the region is written again later.
+    pub fn restore_dirty(&mut self, copy: &PoiRegionCopy) {
+        if let Some(region) = self.regions.get_mut(&copy.key) {
+            region.dirty = true;
+        }
     }
 
     /// Get count of loaded regions
