@@ -393,7 +393,12 @@ impl Mob for AllayEntity {
     }
 
     fn has_global_tick_reach(&self) -> bool {
-        true
+        // Only a liked note block or player takes it beyond its own surroundings.
+        let world = self.get_entity().world.load();
+        self.mob_entity.with_brain(self, |brain| {
+            brain.has_memory_value(types::LIKED_NOTEBLOCK_POSITION.id())
+                || ai::liked_player(brain, &world, self).is_some()
+        })
     }
 
     fn can_pick_up_loot(&self, brain: Option<&BrainState>) -> bool {
@@ -650,10 +655,41 @@ impl Mob for AllayEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity::ai::test_support::world;
+    use crate::entity::ai::test_support::{java_sound_recipient, server, world};
+    use pumpkin_data::dimension::Dimension;
     use pumpkin_data::item::Item;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_allay_reaches_the_whole_world_only_with_something_to_deliver_to() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) = java_sound_recipient(&server, &world, "liked")?;
+        let allay = AllayEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.0, 64.0, 0.0),
+            &EntityType::ALLAY,
+        ));
+        let player_at = |x: f64| player.get_entity().set_pos(Vector3::new(x, 64.0, 0.0));
+
+        player_at(10.0);
+        assert!(!allay.has_global_tick_reach(), "wild allay");
+
+        allay.mob_entity.with_brain(allay.as_ref(), |brain| {
+            brain.set(types::LIKED_PLAYER, player.gameprofile.id);
+        });
+        assert!(allay.has_global_tick_reach(), "liked player in range");
+        player_at(100.0);
+        assert!(!allay.has_global_tick_reach(), "liked player out of range");
+
+        ai::hear_noteblock(&allay, BlockPos::new(500, 64, 0));
+        assert!(allay.has_global_tick_reach(), "liked note block");
+
+        server.shutdown().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn duplication_cools_down_both_allays_and_persists_the_child() -> TestResult {
