@@ -57,7 +57,17 @@ const MAX_CONTACT_SECTIONS: i64 = 64;
 const MAX_CONTACT_BLOCKS: usize = 4096;
 
 // Cell operations and candidate visits allowed in each planning phase.
-const MAX_PLANNING_WORK: usize = 262_144;
+const MAX_PLANNING_WORK: usize = 1 << 20;
+
+thread_local! {
+    /// Set when this thread's planning runs out of budget.
+    static OVER_BUDGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether planning on this thread ran out of budget since the last call.
+pub(in crate::world) fn take_over_budget() -> bool {
+    OVER_BUDGET.replace(false)
+}
 
 struct PlanningBudget {
     remaining: usize,
@@ -73,7 +83,11 @@ impl Default for PlanningBudget {
 
 impl PlanningBudget {
     fn spend(&mut self, work: usize) -> Option<()> {
-        self.remaining = self.remaining.checked_sub(work)?;
+        let Some(remaining) = self.remaining.checked_sub(work) else {
+            OVER_BUDGET.set(true);
+            return None;
+        };
+        self.remaining = remaining;
         Some(())
     }
 
@@ -109,6 +123,10 @@ pub(in crate::world) struct CostGuard {
     series: Vec<u64>,
     hold: u16,
     series_won: bool,
+    /// This tick's plan ran over budget.
+    refused: bool,
+    /// Over-budget plans since the current choice was made.
+    refusals: usize,
 }
 
 impl CostGuard {
@@ -121,13 +139,28 @@ impl CostGuard {
         }
     }
 
+    /// This tick's plan ran over budget: it cost its time and the tick ran in series anyway.
+    pub(in crate::world) const fn refused_over_budget(&mut self) {
+        self.refused = true;
+    }
+
     /// Takes the time one tick spent on each entity. A tick that did not run the way being
-    /// timed, such as a rejected plan, is no sample.
+    /// timed is no sample, except that a plan over budget counts as the price of islands.
+    /// Other rejected plans do not count.
     pub(in crate::world) fn record(&mut self, used_islands: bool, nanos_per_entity: u64) {
+        let refused = std::mem::take(&mut self.refused);
         if self.hold > 0 {
             self.hold -= 1;
+            if refused {
+                self.refusals += 1;
+                // The load outgrew the budget while islands held: time both ways again.
+                if self.refusals == COST_PROBE_TICKS {
+                    self.hold = 0;
+                }
+            }
             return;
         }
+        let used_islands = used_islands || refused;
         if used_islands != self.wants_islands() {
             return;
         }
@@ -139,6 +172,7 @@ impl CostGuard {
         if self.series.len() == COST_PROBE_TICKS {
             self.series_won = median(&mut self.series) <= median(&mut self.islands);
             self.hold = COST_HOLD_TICKS;
+            self.refusals = 0;
             self.islands.clear();
             self.series.clear();
         }
@@ -804,6 +838,9 @@ const fn union(a: &BoundingBox, b: &BoundingBox) -> BoundingBox {
 pub struct Islands {
     /// Node indices in list order.
     pub islands: Vec<Vec<usize>>,
+    /// Planning work spent, out of `MAX_PLANNING_WORK`.
+    #[cfg(test)]
+    work: usize,
     #[cfg(debug_assertions)]
     pub island_of: Arc<IslandMap>,
 }
@@ -952,6 +989,8 @@ pub(crate) fn partition_with_passive_writes(
         .collect();
     Some(Islands {
         islands,
+        #[cfg(test)]
+        work: MAX_PLANNING_WORK - budget.remaining,
         #[cfg(debug_assertions)]
         island_of: Arc::new(island_of),
     })
@@ -1093,6 +1132,7 @@ impl Grid {
                     merged: false,
                 });
                 cell.members.push(slot);
+                cell.merged = false;
                 cell.lowest_top = cell.lowest_top.min(area.max.y);
                 cell.highest_bottom = cell.highest_bottom.max(area.min.y);
             }
@@ -1154,6 +1194,11 @@ impl Grid {
                     let Some(cell) = cells.get_mut(&(x, z)) else {
                         continue;
                     };
+                    // Sets never split, so a column already in this box's set has nothing to add.
+                    if cell.merged && sets.find(slot) == sets.find(cell.members[0]) {
+                        budget.spend(1)?;
+                        continue;
+                    }
                     let (min_x, min_z) = (f64::from(x) * size, f64::from(z) * size);
                     // `area` spans the column and every member's height, so all members overlap it.
                     let covered = area.min.x <= min_x
@@ -1180,6 +1225,11 @@ impl Grid {
                         if query.visit(member) && overlaps(area, &self.boxes[member]) {
                             sets.union(slot, member);
                         }
+                    }
+                    // Stops at the first member outside, and costs no more than the pass above.
+                    if !cell.merged {
+                        let root = sets.find(cell.members[0]);
+                        cell.merged = cell.members.iter().all(|&member| sets.find(member) == root);
                     }
                 }
             }
@@ -1279,6 +1329,52 @@ mod tests {
             guard.record(false, 5);
         }
         assert!(guard.wants_islands());
+    }
+
+    /// Without counting refusals, a world over budget plans for ever. A changing entity count,
+    /// the normal case with spawning, cancels the probe interval, so it plans every tick.
+    #[test]
+    fn a_plan_always_over_budget_is_only_tried_while_timing() {
+        let attempts = |count: fn(usize) -> usize| {
+            let mut schedule = super::Schedule::default();
+            let mut attempts = 0;
+            for tick in 0..3000 {
+                let planned = schedule.should_plan(count(tick));
+                if planned {
+                    attempts += 1;
+                    schedule.record_plan(count(tick));
+                    schedule.cost.refused_over_budget();
+                }
+                schedule.cost.record(false, if planned { 13 } else { 10 });
+            }
+            attempts
+        };
+        assert_eq!(attempts(|_| 2000), 2 * super::COST_PROBE_TICKS);
+        assert_eq!(
+            attempts(|tick| 2000 + tick % 2),
+            3 * super::COST_PROBE_TICKS
+        );
+    }
+
+    #[test]
+    fn refusals_while_islands_hold_end_the_hold() {
+        let mut guard = super::CostGuard::default();
+        for used_islands in [true, false] {
+            for _ in 0..super::COST_PROBE_TICKS {
+                guard.record(used_islands, if used_islands { 5 } else { 9 });
+            }
+        }
+        let refuse = |guard: &mut super::CostGuard, times: usize| {
+            for _ in 0..times {
+                guard.refused_over_budget();
+                guard.record(false, 13);
+            }
+        };
+        // Ends the hold, then 19 of the 20 new island samples.
+        refuse(&mut guard, 2 * super::COST_PROBE_TICKS - 1);
+        assert!(guard.wants_islands());
+        refuse(&mut guard, 1);
+        assert!(!guard.wants_islands(), "series must be timed now");
     }
 
     use super::*;
@@ -1597,6 +1693,53 @@ mod tests {
         Ok(())
     }
 
+    /// The load test's world: 25 players apart, 77 mobs around each, mostly hostile and so
+    /// unaudited. Without the column shortcut this needs ten times the budget.
+    #[test]
+    fn a_loaded_server_plans_within_the_budget() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let mut random = StdRng::seed_from_u64(1);
+        let mut nodes = Vec::new();
+        let mut players = Vec::new();
+        for player in 0..25 {
+            let corner = (f64::from(player % 5) * 400.0, f64::from(player / 5) * 400.0);
+            players.push((10_000 + player, cube(corner.0, 1.0)));
+            for mob in 0..77 {
+                let min = Vector3::new(
+                    corner.0 + random.random_range(0.0..96.0),
+                    64.0,
+                    corner.1 + random.random_range(0.0..96.0),
+                );
+                let body = BoundingBox::new(min, min + Vector3::new(0.9, 1.4, 0.9));
+                let id = player * 77 + mob;
+                let reach = if mob < 62 {
+                    TickReach::conservative(&body, 24.0, Vec::new())
+                } else {
+                    let body = body.expand(0.6, 0.6, 0.6);
+                    let mut reads = body.expand(17.0, 17.0, 17.0);
+                    reads.min.y = f64::NEG_INFINITY;
+                    reads.max.y = f64::INFINITY;
+                    TickReach {
+                        body,
+                        entities: body.expand(0.5, 0.5, 0.5),
+                        players: body,
+                        block_reads: reads,
+                        block_writes: None,
+                        global: false,
+                        links: Vec::new(),
+                    }
+                };
+                nodes.push((id, reach));
+            }
+        }
+        let work = partition(&nodes, &[], &players).map(|planned| planned.work);
+        assert!(
+            work.is_some_and(|work| work <= MAX_PLANNING_WORK / 2),
+            "planning work {work:?} of {MAX_PLANNING_WORK}"
+        );
+    }
+
     #[test]
     fn partition_matches_pairwise_connected_components() {
         use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -1612,8 +1755,10 @@ mod tests {
         }
 
         let mut random = StdRng::seed_from_u64(42);
-        for _ in 0..32 {
-            let nodes: Vec<_> = (0..64)
+        for case in 0..80 {
+            // The later cases crowd many mixed reaches together, at three densities.
+            let dense = (case >= 32).then(|| [48.0, 200.0, 600.0][case % 3]);
+            let mut nodes: Vec<_> = (0..64)
                 .map(|id| {
                     let body = if id < 48 {
                         let min = Vector3::new(
@@ -1642,6 +1787,40 @@ mod tests {
                     )
                 })
                 .collect();
+            if let Some(spread) = dense {
+                nodes = (0..200)
+                    .map(|id| {
+                        let min = Vector3::new(
+                            random.random_range(0.0..spread),
+                            64.0,
+                            random.random_range(0.0..spread),
+                        );
+                        let body = BoundingBox::new(min, min + Vector3::new(0.9, 1.4, 0.9));
+                        let mut grow = |ranges: [f64; 4]| {
+                            let range = ranges[random.random_range(0..4)];
+                            body.expand(range, range, range)
+                        };
+                        let entities = grow([0.0, 0.5, 4.0, 24.0]);
+                        let players = grow([1.0, 8.0, 16.0, 32.0]);
+                        let mut reads = grow([1.0, 16.0, 20.0, 41.0]);
+                        reads.min.y = f64::NEG_INFINITY;
+                        reads.max.y = f64::INFINITY;
+                        let writes = grow([0.0, 1.0, 9.0, 17.0]);
+                        (
+                            id,
+                            TickReach {
+                                body,
+                                entities,
+                                players,
+                                block_reads: reads,
+                                block_writes: (id % 3 == 0).then_some(writes),
+                                global: false,
+                                links: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect();
+            }
             let idle: Vec<_> = (100..104).map(|id| (id, bounds(&mut random))).collect();
             let players: Vec<_> = (200..203).map(|id| (id, bounds(&mut random))).collect();
             let bodies: Vec<_> = nodes
