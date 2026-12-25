@@ -23,6 +23,10 @@ pub struct LevelConfig {
     #[serde(default = "default_save_point_confirm_secs")]
     #[toml(default = Self::default().save_point_confirm_secs)]
     pub save_point_confirm_secs: u64,
+    /// Whether endermen pick up and place blocks. The `mobGriefing` game rule still applies.
+    #[serde(default = "default_enderman_moves_blocks")]
+    #[toml(default = Self::default().enderman_moves_blocks)]
+    pub enderman_moves_blocks: bool,
     /// Margins for ticking entities in parallel islands.
     #[serde(default)]
     #[toml(default = Self::default().entity_islands)]
@@ -91,6 +95,10 @@ const fn default_save_point_confirm_secs() -> u64 {
     10
 }
 
+const fn default_enderman_moves_blocks() -> bool {
+    true
+}
+
 const fn default_autosave_ticks() -> u64 {
     6000 // Default to 5 minutes at 20 TPS
 }
@@ -102,6 +110,7 @@ impl Default for LevelConfig {
             lighting: LightingEngineConfig::default(),
             autosave_ticks: default_autosave_ticks(),
             save_point_confirm_secs: default_save_point_confirm_secs(),
+            enderman_moves_blocks: default_enderman_moves_blocks(),
             entity_islands: EntityIslandsConfig::default(),
             chunk_io_threads: 0,
         }

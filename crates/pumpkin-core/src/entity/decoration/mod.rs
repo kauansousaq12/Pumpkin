@@ -18,6 +18,10 @@ fn attachment_ignores_explosion(
 }
 
 use super::EntityBase;
+use crate::plugin::api::events::hanging::{
+    hanging_break::HangingBreakEvent, hanging_break_by_entity::HangingBreakByEntityEvent,
+};
+use crate::world::World;
 use crate::world::game_event::GameEventContext;
 use pumpkin_data::game_event::GameEvent;
 use std::sync::{Arc, OnceLock};
@@ -36,6 +40,35 @@ fn mob_damage_blocked(entity: &super::Entity, cause: Option<&dyn EntityBase>) ->
             .load()
             .game_rules
             .mob_griefing
+}
+
+/// Asks plugins before an item frame or painting is broken.
+fn hanging_break_allowed(entity: &super::Entity, cause: Option<&dyn EntityBase>) -> bool {
+    let world = entity.world.load_full();
+    let Some(server) = world.server.upgrade() else {
+        return true;
+    };
+    // Not registered in the world yet: there is nothing a plugin could look up.
+    let Some(hanging) = world.get_entity_by_id(entity.entity_id) else {
+        return true;
+    };
+    let remover = cause.and_then(|cause| world.get_entity_by_id(cause.get_entity().entity_id));
+    match remover {
+        Some(remover) => {
+            let event = HangingBreakByEntityEvent::new(hanging, remover);
+            !server
+                .plugin_manager
+                .fire_blocking(&server, event)
+                .cancelled
+        }
+        None => {
+            let event = HangingBreakEvent::new(hanging, None);
+            !server
+                .plugin_manager
+                .fire_blocking(&server, event)
+                .cancelled
+        }
+    }
 }
 
 fn kill_with_damage(

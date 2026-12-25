@@ -327,6 +327,7 @@ impl From<bool> for DispenseResult {
 impl DispenserBlock {
     fn dispense(ctx: &DispenseContext<'_>, dispenser: &DispenserBlockEntity, item: &mut ItemStack) {
         let mut event = crate::plugin::api::events::block::block_dispense::BlockDispenseEvent::new(
+            ctx.world.clone(),
             *ctx.position,
             item.item.registry_key.to_string(),
         );
