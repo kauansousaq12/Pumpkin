@@ -273,6 +273,8 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
                     client.close();
                     client.await_tasks().await;
                 }
+                // Leaving changes the world and the player's data, so not during a copy.
+                let _between = server.save_points.between_points().await;
                 player.remove().await;
                 player.save_on_disconnect(&server).await;
                 // Unregister last: a login that waits for this player to disappear (see
@@ -758,6 +760,8 @@ impl PumpkinServer {
                         client.progress_player_packets(&player).await;
                         client.close().await;
                         client.await_tasks().await;
+                        // Leaving changes the world and the player's data, so not during a copy.
+                        let _between = server.save_points.between_points().await;
                         player.remove().await;
                         player.save_on_disconnect(&server).await;
                         server.remove_player(&player);
