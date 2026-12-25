@@ -3,6 +3,7 @@ use crate::entity::EntityBase;
 use crate::entity::mob::spawn::{EntitySpawnReason, SpawnRuleLevel, finalize_spawn};
 use crate::entity::r#type::{check_spawn_rules, from_type};
 use crate::world::World;
+use crate::world::border::Worldborder;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use pumpkin_data::biome::Spawner;
@@ -27,6 +28,7 @@ use pumpkin_world::generation::proto_chunk::GenerationCache;
 use pumpkin_world::world::BlockAccessor;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, rng};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
@@ -86,7 +88,8 @@ struct ActiveSpawnPlayer {
 
 pub struct LocalMobCapCalculator {
     player_mob_counts: DashMap<i32, MobCounts>,
-    players_near_chunk: DashMap<Vector2<i32>, Arc<[i32]>>,
+    /// Built once from `active_players`; a chunk that is missing has none.
+    players_near_chunk: FxHashMap<Vector2<i32>, Arc<[i32]>>,
     active_players: Option<Arc<[ActiveSpawnPlayer]>>,
 }
 
@@ -96,13 +99,9 @@ impl Clone for LocalMobCapCalculator {
         for r in &self.player_mob_counts {
             player_mob_counts.insert(*r.key(), r.value().clone());
         }
-        let players_near_chunk = DashMap::new();
-        for r in &self.players_near_chunk {
-            players_near_chunk.insert(*r.key(), r.value().clone());
-        }
         Self {
             player_mob_counts,
-            players_near_chunk,
+            players_near_chunk: self.players_near_chunk.clone(),
             active_players: self.active_players.clone(),
         }
     }
@@ -112,7 +111,7 @@ impl Default for LocalMobCapCalculator {
     fn default() -> Self {
         Self {
             player_mob_counts: DashMap::new(),
-            players_near_chunk: DashMap::new(),
+            players_near_chunk: FxHashMap::default(),
             active_players: None,
         }
     }
@@ -145,9 +144,23 @@ impl LocalMobCapCalculator {
     }
 
     fn around(active: Vec<ActiveSpawnPlayer>) -> Self {
+        let mut near: FxHashMap<Vector2<i32>, Vec<i32>> = FxHashMap::default();
+        for player in &active {
+            for x in -9..=9 {
+                for z in -9..=9 {
+                    let chunk_pos = Vector2::new(player.chunk_pos.x + x, player.chunk_pos.y + z);
+                    if Self::calc_distance(chunk_pos, &player.pos) < 16384.0 {
+                        near.entry(chunk_pos).or_default().push(player.entity_id);
+                    }
+                }
+            }
+        }
         Self {
             player_mob_counts: DashMap::new(),
-            players_near_chunk: DashMap::new(),
+            players_near_chunk: near
+                .into_iter()
+                .map(|(chunk_pos, players)| (chunk_pos, players.into()))
+                .collect(),
             active_players: Some(active.into()),
         }
     }
@@ -192,33 +205,24 @@ impl LocalMobCapCalculator {
     }
 
     fn get_players_near(&self, world: &World, chunk_pos: Vector2<i32>) -> Arc<[i32]> {
-        if let Some(players) = self.players_near_chunk.get(&chunk_pos) {
-            return players.value().clone();
+        if self.active_players.is_some() {
+            return self
+                .players_near_chunk
+                .get(&chunk_pos)
+                .cloned()
+                .unwrap_or_default();
         }
-
-        let mut players = Vec::new();
-        if let Some(active_players) = &self.active_players {
-            for p in active_players.iter() {
-                if (chunk_pos.x - p.chunk_pos.x).abs() <= 9
-                    && (chunk_pos.y - p.chunk_pos.y).abs() <= 9
-                    && Self::calc_distance(chunk_pos, &p.pos) < 16384.0
-                {
-                    players.push(p.entity_id);
-                }
-            }
-        } else {
-            for player in world.players.load().iter() {
-                if player.gamemode.load() == GameMode::Spectator {
-                    continue;
-                }
-                if Self::calc_distance(chunk_pos, &player.position()) < 16384.0 {
-                    players.push(player.entity_id());
-                }
-            }
-        }
-        let players: Arc<[i32]> = players.into();
-        self.players_near_chunk.insert(chunk_pos, players.clone());
-        players
+        // Only the empty state, before the first tick, has no player list.
+        world
+            .players
+            .load()
+            .iter()
+            .filter(|player| {
+                player.gamemode.load() != GameMode::Spectator
+                    && Self::calc_distance(chunk_pos, &player.position()) < 16384.0
+            })
+            .map(|player| player.entity_id())
+            .collect()
     }
 
     pub fn add_mob(&self, chunk_pos: Vector2<i32>, world: &World, category: &'static MobCategory) {
@@ -558,8 +562,84 @@ pub fn get_filtered_spawning_categories(
     ret
 }
 
+/// What the spawn loop reads for every position, taken once per tick.
+pub struct SpawnSnapshot {
+    border: Worldborder,
+    active_chunks: Arc<FxHashSet<Vector2<i32>>>,
+    /// The respawn point, when it is in this dimension.
+    spawn_point: Option<(i32, i32, i32)>,
+}
+
+impl SpawnSnapshot {
+    #[must_use]
+    pub fn new(world: &World) -> Self {
+        let level_info = world.level_info.load();
+        Self {
+            border: world
+                .worldborder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            active_chunks: world
+                .active_chunks
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            spawn_point: (level_info.spawn_dimension == world.dimension.minecraft_name)
+                .then_some((level_info.spawn_x, level_info.spawn_y, level_info.spawn_z)),
+        }
+    }
+
+    #[must_use]
+    pub fn contains_chunk(&self, chunk_pos: Vector2<i32>) -> bool {
+        self.border.contains_chunk(chunk_pos.x, chunk_pos.y)
+    }
+}
+
+/// Block reads that keep the last chunk in hand, since neighboring reads mostly share it.
+struct SpawnBlocks<'a> {
+    world: &'a World,
+    chunk: Option<(Vector2<i32>, Arc<ChunkData>)>,
+}
+
+impl<'a> SpawnBlocks<'a> {
+    const fn new(world: &'a World) -> Self {
+        Self { world, chunk: None }
+    }
+
+    /// `World::get_block_state`.
+    fn state(&mut self, position: &BlockPos) -> &'static BlockState {
+        let (chunk_pos, relative) = position.chunk_and_chunk_relative_position();
+        if self
+            .chunk
+            .as_ref()
+            .is_none_or(|(held, _)| *held != chunk_pos)
+        {
+            self.chunk = self
+                .world
+                .level
+                .read_chunk_sync(&chunk_pos, Arc::clone)
+                .map(|chunk| (chunk_pos, chunk));
+        }
+        let id = self
+            .chunk
+            .as_ref()
+            .filter(|_| self.world.is_in_build_limit(*position))
+            .and_then(|(_, chunk)| {
+                chunk.section.get_block_absolute_y(
+                    relative.x as usize,
+                    relative.y,
+                    relative.z as usize,
+                )
+            })
+            .unwrap_or(Block::AIR.default_state.id);
+        BlockState::from_id(id)
+    }
+}
+
 pub fn spawn_for_chunk(
     world: &Arc<World>,
+    around: &SpawnSnapshot,
     chunk_pos: Vector2<i32>,
     chunk: &Arc<ChunkData>,
     spawn_state: &SpawnState,
@@ -573,6 +653,7 @@ pub fn spawn_for_chunk(
                 spawn_category_for_position(
                     category,
                     world,
+                    around,
                     random_pos,
                     &chunk_pos,
                     spawn_state,
@@ -842,14 +923,15 @@ pub fn adjust_spawn_position(
 pub fn spawn_category_for_position(
     category: &'static MobCategory,
     world: &Arc<World>,
+    around: &SpawnSnapshot,
     pos: BlockPos,
     chunk_pos: &Vector2<i32>,
     spawn_state: &SpawnState,
     is_thundering: bool,
 ) {
     let y_start = pos.0.y;
-    let state = world.get_block_state(&pos);
-    if state.is_solid_block() {
+    let mut blocks = SpawnBlocks::new(world);
+    if blocks.state(&pos).is_solid_block() {
         return;
     }
 
@@ -878,7 +960,7 @@ pub fn spawn_category_for_position(
 
             if let Some(player_distance_sq) = nearest_player_distance_sq
                 && is_right_distance_to_player_and_spawn_point(
-                    world,
+                    around,
                     &check_pos,
                     chunk_pos,
                     player_distance_sq,
@@ -907,6 +989,8 @@ pub fn spawn_category_for_position(
 
                 if is_valid_spawn_position_for_type(
                     world,
+                    around,
+                    &mut blocks,
                     &check_pos,
                     category,
                     entity_type,
@@ -978,7 +1062,7 @@ pub fn get_nearest_player(pos: &Vector3<f64>, player_positions: &[Vector3<f64>])
 
 #[must_use]
 pub fn is_right_distance_to_player_and_spawn_point(
-    world: &World,
+    around: &SpawnSnapshot,
     pos: &BlockPos,
     chunk_pos: &Vector2<i32>,
     nearest_player_distance_sq: f64,
@@ -987,11 +1071,10 @@ pub fn is_right_distance_to_player_and_spawn_point(
         return false;
     }
 
-    let level_info = world.level_info.load();
-    if level_info.spawn_dimension == world.dimension.minecraft_name {
-        let dx = f64::from(level_info.spawn_x - pos.0.x);
-        let dy = (f64::from(level_info.spawn_y) + 0.5) - f64::from(pos.0.y);
-        let dz = f64::from(level_info.spawn_z - pos.0.z);
+    if let Some((spawn_x, spawn_y, spawn_z)) = around.spawn_point {
+        let dx = f64::from(spawn_x - pos.0.x);
+        let dy = (f64::from(spawn_y) + 0.5) - f64::from(pos.0.y);
+        let dz = f64::from(spawn_z - pos.0.z);
         if dx * dx + dy * dy + dz * dz < 576.0 {
             return false;
         }
@@ -1001,16 +1084,7 @@ pub fn is_right_distance_to_player_and_spawn_point(
     let chunk_z = get_section_cord(pos.0.z);
     let target_chunk = Vector2::new(chunk_x, chunk_z);
     target_chunk == *chunk_pos
-        || (world
-            .active_chunks
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&target_chunk)
-            && world
-                .worldborder
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_chunk(chunk_x, chunk_z))
+        || (around.active_chunks.contains(&target_chunk) && around.contains_chunk(target_chunk))
 }
 
 fn structure_spawn_override_at(
@@ -1130,8 +1204,10 @@ fn choose_spawner<'a, R: rand::Rng + ?Sized>(
 }
 
 #[must_use]
-pub fn is_valid_spawn_position_for_type(
+fn is_valid_spawn_position_for_type(
     world: &Arc<World>,
+    around: &SpawnSnapshot,
+    blocks: &mut SpawnBlocks,
     block_pos: &BlockPos,
     category: &'static MobCategory,
     entity_type: &'static EntityType,
@@ -1149,10 +1225,12 @@ pub fn is_valid_spawn_position_for_type(
     {
         return false;
     }
-    if !entity_type.summonable || !can_spawn_mob_at(world, category, spawner, block_pos) {
-        return false;
-    }
-    if !is_spawn_position_ok(world, block_pos, entity_type) {
+    // Neither test draws random numbers. The blocks refuse far more positions than the biome
+    // list and are cheaper to read.
+    if !entity_type.summonable
+        || !spawn_position_ok(world, &around.border, blocks, block_pos, entity_type)
+        || !can_spawn_mob_at(world, category, spawner, block_pos)
+    {
         return false;
     }
     if !check_spawn_rules(
@@ -1178,30 +1256,49 @@ pub fn is_spawn_position_ok(
     block_pos: &BlockPos,
     entity_type: &'static EntityType,
 ) -> bool {
-    let within_bounds = world
+    let border = world
         .worldborder
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_block(block_pos.0.x, block_pos.0.z);
+        .clone();
+    spawn_position_ok(
+        world,
+        &border,
+        &mut SpawnBlocks::new(world),
+        block_pos,
+        entity_type,
+    )
+}
+
+fn spawn_position_ok(
+    world: &Arc<World>,
+    border: &Worldborder,
+    blocks: &mut SpawnBlocks,
+    block_pos: &BlockPos,
+    entity_type: &'static EntityType,
+) -> bool {
+    let within_bounds = border.contains_block(block_pos.0.x, block_pos.0.z);
 
     match entity_type.spawn_restriction.location {
         SpawnLocation::InLava => {
-            within_bounds && world.get_fluid(block_pos).has_tag(&MINECRAFT_LAVA)
+            within_bounds
+                && Fluid::of_block_state(blocks.state(block_pos).id).has_tag(&MINECRAFT_LAVA)
         }
         SpawnLocation::InWater => {
             if !within_bounds {
                 return false;
             }
-            let above_state = world.get_block_state(&block_pos.up());
-            world.get_fluid(block_pos).has_tag(&MINECRAFT_WATER) && !above_state.is_solid_block()
+            let above_state = blocks.state(&block_pos.up());
+            Fluid::of_block_state(blocks.state(block_pos).id).has_tag(&MINECRAFT_WATER)
+                && !above_state.is_solid_block()
         }
         SpawnLocation::OnGround => {
             if !within_bounds {
                 return false;
             }
-            let down = world.get_block_state(&block_pos.down());
-            let up = world.get_block_state(&block_pos.up());
-            let cur = world.get_block_state(block_pos);
+            let down = blocks.state(&block_pos.down());
+            let up = blocks.state(&block_pos.up());
+            let cur = blocks.state(block_pos);
             let is_valid_spawn_below = is_valid_spawn_floor(down, entity_type);
 
             is_valid_spawn_below
@@ -1420,7 +1517,12 @@ mod tests {
         *world.active_chunks.write().map_err(|_| "active chunks")? =
             Arc::new(std::iter::once(pos.chunk_position()).collect());
         let allowed = || {
-            is_right_distance_to_player_and_spawn_point(&world, &pos, &Vector2::new(5, 0), 625.0)
+            is_right_distance_to_player_and_spawn_point(
+                &SpawnSnapshot::new(&world),
+                &pos,
+                &Vector2::new(5, 0),
+                625.0,
+            )
         };
 
         world.worldborder.lock().map_err(|_| "border")?.new_diameter = 200.0;
@@ -1442,7 +1544,12 @@ mod tests {
         let mut info = (**world.level_info.load()).clone();
         let pos = BlockPos::new(info.spawn_x, info.spawn_y, info.spawn_z);
         let allowed = || {
-            is_right_distance_to_player_and_spawn_point(&world, &pos, &pos.chunk_position(), 625.0)
+            is_right_distance_to_player_and_spawn_point(
+                &SpawnSnapshot::new(&world),
+                &pos,
+                &pos.chunk_position(),
+                625.0,
+            )
         };
         assert!(allowed());
         info.spawn_dimension = world.dimension.minecraft_name.to_owned();
@@ -1737,6 +1844,7 @@ mod tests {
 
         SEEDED_SPAWNS.set(Some(StdRng::seed_from_u64(26_041)));
         let categories: Vec<&'static MobCategory> = MobCategory::SPAWNING_CATEGORIES.to_vec();
+        let around = SpawnSnapshot::new(&world);
         for _ in 0..1500 {
             let players = test_player(Vector3::new(8.5, f64::from(floor + 1), 8.5));
             let state = SpawnState::counting(289, &world.entities, &world, players);
@@ -1745,7 +1853,7 @@ mod tests {
                     .level
                     .read_chunk_sync(&pos, Clone::clone)
                     .ok_or("chunk")?;
-                spawn_for_chunk(&world, pos, &chunk, &state, &categories, false);
+                spawn_for_chunk(&world, &around, pos, &chunk, &state, &categories, false);
             }
         }
         SEEDED_SPAWNS.set(None);
