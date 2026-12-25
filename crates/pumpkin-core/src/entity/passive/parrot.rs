@@ -252,7 +252,8 @@ impl Mob for ParrotEntity {
         Some(Self::ambient(&self.get_entity().world.load()))
     }
     fn has_global_tick_reach(&self) -> bool {
-        true
+        // The jump to a far owner is its only effect outside its own surroundings.
+        FollowOwnerGoal::owner_to_teleport_to(self).is_some()
     }
     fn as_tamable(&self) -> Option<&dyn super::tamable::TamableAnimal> {
         Some(self)
@@ -504,13 +505,47 @@ const IMITATIONS: &[(&EntityType, Sound)] = &[
 mod tests {
     use super::*;
     use crate::entity::{
-        ageable::AgeableMob, ai::test_support::world, passive::tamable::TamableAnimal,
+        ageable::AgeableMob,
+        ai::test_support::{java_sound_recipient, server, world},
+        passive::tamable::TamableAnimal,
     };
+    use pumpkin_data::dimension::Dimension;
     use pumpkin_data::item::Item;
     use pumpkin_data::tag::{self, Taggable};
     use pumpkin_util::math::vector3::Vector3;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parrot_reaches_the_whole_world_only_when_it_can_teleport() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (owner, _peer) = java_sound_recipient(&server, &world, "owner")?;
+        let parrot = ParrotEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.0, 64.0, 0.0),
+            &EntityType::PARROT,
+        ));
+        let owner_at = |x: f64| owner.get_entity().set_pos(Vector3::new(x, 64.0, 0.0));
+
+        owner_at(100.0);
+        assert!(!parrot.has_global_tick_reach(), "wild parrot");
+
+        parrot.tame(owner.gameprofile.id);
+        assert!(parrot.has_global_tick_reach());
+
+        owner_at(11.9);
+        assert!(!parrot.has_global_tick_reach(), "owner within 12 blocks");
+        owner_at(12.0);
+        assert!(parrot.has_global_tick_reach(), "teleport distance");
+
+        parrot.set_ordered_to_sit(true);
+        assert!(!parrot.has_global_tick_reach(), "sitting parrot stays put");
+
+        server.shutdown().await;
+        Ok(())
+    }
 
     /// The interaction is gated on the vanilla `parrot_poisonous_food` tag rather than
     /// on a hardcoded cookie id, so check the tag actually resolves the way the
