@@ -261,6 +261,7 @@ impl Server {
         );
 
         let world_path = basic_config.get_world_path();
+        save_point::replay_journal(&world_path, &advanced_config.world.chunk).await?;
         let save_points = save_point::SavePoints::new(
             world_path.clone(),
             Duration::from_secs(advanced_config.world.save_point_confirm_secs),
