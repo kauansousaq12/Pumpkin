@@ -233,6 +233,16 @@ impl SavePoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        entity::ai::test_support,
+        plugin::{BoxFuture, EventPriority, EventRwHandler},
+    };
+    use pumpkin_nbt::tag::NbtTag;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+
+    const CHILD: &str = "PUMPKIN_SAVE_POINT_CHILD";
+    const CHUNK: Vector2<i32> = Vector2::new(0, 0);
 
     #[test]
     fn the_marker_survives_a_restart_and_numbers_only_grow() {
@@ -244,5 +254,127 @@ mod tests {
         let points = SavePoints::new(folder.path().to_path_buf());
         assert_eq!(points.last(), (7, 99));
         assert_eq!(points.request(), 8);
+    }
+
+    fn note(chunk: &ChunkData, value: &str) {
+        chunk.set_custom_data("test", "note", NbtTag::String(value.into()));
+    }
+
+    fn loaded_chunk(server: &Arc<Server>) -> Arc<ChunkData> {
+        let world = server.worlds.load()[0].clone();
+        let chunk = ChunkData::empty_sync(CHUNK.x, CHUNK.y);
+        world.level.loaded_chunks.insert(CHUNK, chunk.clone());
+        chunk
+    }
+
+    /// Saves "one", then dies before, during or after the point that carries "two".
+    async fn die_at(stage: &str, folder: &Path) {
+        let server = test_support::server_at(folder).await.unwrap();
+        let chunk = loaded_chunk(&server);
+        note(&chunk, "one");
+        let point = SavePoints::copy(&server).await;
+        SavePoints::write(&server, point).await;
+        note(&chunk, "two");
+        if stage == "before" {
+            std::process::abort();
+        }
+        let point = SavePoints::copy(&server).await;
+        if stage == "during" {
+            std::process::abort();
+        }
+        note(&chunk, "three");
+        SavePoints::write(&server, point).await;
+        std::process::abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn killing_the_process_keeps_the_last_whole_point() {
+        if let Ok(spec) = std::env::var(CHILD) {
+            let (stage, path) = spec.split_once(' ').unwrap();
+            // The parent owns the folder.
+            die_at(stage, Path::new(path)).await;
+            return;
+        }
+        for (stage, number, expected) in [
+            ("before", 1, "one"),
+            ("during", 1, "one"),
+            ("after", 2, "two"),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "server::save_point::tests::killing_the_process_keeps_the_last_whole_point",
+                    "--exact",
+                ])
+                .env(CHILD, format!("{stage} {}", folder.path().display()))
+                .status()
+                .unwrap();
+            assert!(!status.success(), "{stage}: the child must die");
+            assert_eq!(read_marker(folder.path()).0, number, "{stage}");
+
+            let server = test_support::server(&folder).await.unwrap();
+            let world = server.worlds.load()[0].clone();
+            let note = world
+                .level
+                .get_or_fetch_chunk(CHUNK, |chunk| chunk.get_custom_data("test", "note"))
+                .await;
+            assert_eq!(note, Some(NbtTag::String(expected.into())), "{stage}");
+            server.shutdown().await;
+        }
+    }
+
+    struct Finished(Arc<Mutex<Vec<(u64, bool)>>>);
+
+    impl EventRwHandler<SavePointFinishedEvent> for Finished {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut SavePointFinishedEvent,
+        ) -> BoxFuture<'a, ()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.number, event.error.is_none()));
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_write_keeps_the_old_marker_and_the_next_point_has_the_change() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = test_support::server(&folder).await.unwrap();
+        let finished = Arc::new(Mutex::new(Vec::new()));
+        server
+            .plugin_manager
+            .register_blocking::<SavePointFinishedEvent, _>(
+                Arc::new(Finished(finished.clone())),
+                EventPriority::Normal,
+                None,
+            );
+        let chunk = loaded_chunk(&server);
+        note(&chunk, "one");
+        let region = server.worlds.load()[0]
+            .level
+            .level_folder
+            .region_folder
+            .clone();
+        // A file where the region folder was: nothing can be written there.
+        std::fs::remove_dir_all(&region).unwrap();
+        std::fs::write(&region, b"full disk").unwrap();
+
+        assert_eq!(server.save_points.request(), 1);
+        assert_eq!(server.save_points.request(), 1);
+        let point = SavePoints::copy(&server).await;
+        SavePoints::write(&server, point).await;
+        assert_eq!(server.save_points.last(), (0, 0));
+
+        std::fs::remove_file(&region).unwrap();
+        std::fs::create_dir(&region).unwrap();
+        let point = SavePoints::copy(&server).await;
+        SavePoints::write(&server, point).await;
+        assert_eq!(server.save_points.last().0, 2);
+        assert_eq!(*finished.lock().unwrap(), [(1, false), (2, true)]);
+        assert!(std::fs::read_dir(&region).unwrap().next().is_some());
+        server.shutdown().await;
     }
 }
