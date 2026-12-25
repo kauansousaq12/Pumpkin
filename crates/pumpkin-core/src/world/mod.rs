@@ -5443,6 +5443,7 @@ impl World {
         Some(broken_block_state)
     }
 
+    #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
     fn break_block_inner(
         self: &Arc<Self>,
         position: &BlockPos,
