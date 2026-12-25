@@ -190,7 +190,7 @@ fn is_water_nearby(world: &Arc<World>, block_pos: &BlockPos) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        entity::{ai::test_support, r#type::from_type},
+        entity::{EntityBase, ai::test_support, r#type::from_type},
         plugin::{
             BoxFuture, EventPriority, EventRwHandler,
             api::events::{
