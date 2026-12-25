@@ -100,6 +100,7 @@ pub struct Level {
     pub(crate) io_lock: crate::chunk_system::IOLock,
     /// A chunk or entity chunk write failed; fails the next save point.
     pub(crate) write_failed: AtomicBool,
+    abandoned: AtomicBool,
     pub(crate) loaded_chunk_changes: Arc<SegQueue<LoadedChunkChange>>,
     /// Chunks the scheduler can't finish loading for now. It refreshes them every second.
     pub(crate) stalled_chunks: Arc<ArcSwap<FxHashSet<Vector2<i32>>>>,
@@ -461,6 +462,7 @@ impl Level {
             loaded_chunks: Arc::default(),
             io_lock: Arc::default(),
             write_failed: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             loaded_chunk_changes: Arc::new(SegQueue::new()),
             stalled_chunks: Arc::default(),
             finishing_veins: Mutex::default(),
@@ -628,8 +630,10 @@ impl Level {
         self.chunk_system_tasks.wait().await;
 
         // Nothing moves the world any more, so what is still queued can be written.
-        self.chunk_saver.set_hold(false);
-        self.entity_saver.set_hold(false);
+        if !self.abandoned.load(Ordering::Acquire) {
+            self.chunk_saver.set_hold(false);
+            self.entity_saver.set_hold(false);
+        }
 
         // save all chunks currently in memory
         let chunks_to_write = self
@@ -1427,6 +1431,11 @@ impl Level {
         self.entity_saver.set_hold(true);
     }
 
+    /// The last save point failed: what is queued is never written, not even on shutdown.
+    pub fn abandon_queued_writes(&self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
+
     /// First half of a save point: copies every dirty chunk and seals the copies together
     /// with the chunks unloaded since the last point. Call it with the world stopped. It only
     /// copies memory; nothing is serialized or written.
@@ -1523,6 +1532,11 @@ impl Level {
         &self,
         positions: &[Vector2<i32>],
     ) -> Result<(), crate::chunk::ChunkWritingError> {
+        if self.abandoned.load(Ordering::Acquire) {
+            return Err(crate::chunk::ChunkWritingError::IoError(
+                std::io::Error::other("chunk writes were abandoned by a failed save point"),
+            ));
+        }
         let hook = self.chunk_save_hook();
         let mut terrain = Vec::new();
         let mut entities = Vec::new();

@@ -20,7 +20,7 @@ use std::{
 
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{
     plugin::api::events::server::{
@@ -32,6 +32,8 @@ use crate::{
 const MARKER: &str = "pumpkin_save_point";
 /// Requests closer to the previous point than this wait and share the next one.
 const MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// Tries for the point taken on shutdown.
+const LAST_POINT_TRIES: u32 = 3;
 
 struct State {
     requested: bool,
@@ -42,6 +44,8 @@ struct State {
     writing: bool,
     last_start: Option<Instant>,
     awaiting: Option<Awaiting>,
+    /// When the last point that is on disk was copied; the server start before the first.
+    written_at: Instant,
 }
 
 /// Plugins the point in progress still needs before it may touch the region files.
@@ -69,6 +73,7 @@ struct Point {
     nonce: u64,
     worlds: Vec<Arc<crate::world::World>>,
     error: Option<String>,
+    copied_at: Instant,
     /// `level.dat` as it was at the copy, so the world age never falls behind the chunks.
     level: pumpkin_world::world_info::LevelData,
 }
@@ -141,6 +146,7 @@ impl SavePoints {
                 writing: false,
                 last_start: None,
                 awaiting: None,
+                written_at: Instant::now(),
             }),
             written_changed: Notify::new(),
             confirmed: Notify::new(),
@@ -261,8 +267,35 @@ impl SavePoints {
             }
             notified.await;
         }
-        let point = Self::copy(server).await;
-        Self::write(server, point).await;
+        let sources = || {
+            server
+                .plugin_manager
+                .handler_sources::<SavePointStartedEvent>()
+        };
+        let plugins = sources();
+        for attempt in 1..=LAST_POINT_TRIES {
+            let point = Self::copy(server).await;
+            // With no plugin to disagree with, shutdown writes what it can, as always.
+            if Self::write(server, point).await || plugins.is_empty() {
+                return;
+            }
+            warn!("The last save point failed, try {attempt} of {LAST_POINT_TRIES}");
+            // Without one of them a new try would write a world its records do not match.
+            if !plugins.is_subset(&sources()) {
+                break;
+            }
+        }
+        let (number, lost) = {
+            let state = server.save_points.state();
+            (state.written.0, state.written_at.elapsed())
+        };
+        error!(
+            "THE LAST SAVE POINT FAILED. Chunk changes waiting in memory are NOT written, so the \
+             world and the plugin records stay at save point {number}: about {lost:?} of play is lost."
+        );
+        for world in server.worlds.load().iter() {
+            world.level.abandon_queued_writes();
+        }
     }
 
     async fn copy(server: &Arc<Server>) -> Point {
@@ -299,6 +332,7 @@ impl SavePoints {
             nonce,
             worlds: Vec::new(),
             error: None,
+            copied_at: started,
             level: server.world_info_snapshot(),
         };
         for world in server.worlds.load().iter() {
@@ -321,13 +355,14 @@ impl SavePoints {
         point
     }
 
-    async fn write(server: &Arc<Server>, point: Point) {
+    async fn write(server: &Arc<Server>, point: Point) -> bool {
         let started = Instant::now();
         let Point {
             number,
             nonce,
             worlds,
             mut error,
+            copied_at,
             level,
         } = point;
         if error.is_none() {
@@ -373,15 +408,20 @@ impl SavePoints {
         if let Some(err) = &error {
             error!("Save point {number} failed: {err}");
         } else {
-            server.save_points.state().written = (number, nonce);
+            let mut state = server.save_points.state();
+            state.written = (number, nonce);
+            state.written_at = copied_at;
+            drop(state);
             info!("Save point {number} on disk after {:?}", started.elapsed());
         }
+        let written = error.is_none();
         server
             .plugin_manager
             .fire(server, SavePointFinishedEvent::new(number, nonce, error))
             .await;
         server.save_points.state().writing = false;
         server.save_points.written_changed.notify_waiters();
+        written
     }
 }
 
@@ -589,6 +629,62 @@ mod tests {
             server.plugin_manager.unregister_handlers("fichas");
             server.shutdown().await;
         }
+    }
+
+    /// Confirms every point from the started handler, with the answer in the flag.
+    struct Answers(Arc<std::sync::atomic::AtomicBool>);
+
+    impl EventRwHandler<SavePointStartedEvent> for Answers {
+        fn handle<'a>(
+            &'a self,
+            server: &'a Arc<Server>,
+            event: &'a mut SavePointStartedEvent,
+        ) -> BoxFuture<'a, ()> {
+            let ok = self.0.load(Ordering::Relaxed);
+            server
+                .save_points
+                .confirm("fichas", event.number, event.nonce, ok);
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    /// A plugin that refuses the last point must find the world of its last good records.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_last_point_leaves_the_world_at_the_previous_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = test_support::server(&folder).await.unwrap();
+        let ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        server
+            .plugin_manager
+            .register_blocking::<SavePointStartedEvent, _>(
+                Arc::new(Answers(ok.clone())),
+                EventPriority::Normal,
+                Some("fichas".into()),
+            );
+        let level = server.worlds.load()[0].level.clone();
+        let chunk = loaded_chunk(&server);
+        note(&chunk, "one");
+        let point = SavePoints::copy(&server).await;
+        assert!(SavePoints::write(&server, point).await);
+
+        ok.store(false, Ordering::Relaxed);
+        note(&chunk, "two");
+        level.loaded_chunks.remove(&CHUNK);
+        level.write_chunks(vec![(CHUNK, chunk)]).await;
+        server.save_points.ticker_stopped.cancel();
+        SavePoints::run_last(&server).await;
+        assert_eq!(server.save_points.last().0, 1);
+        server.plugin_manager.unregister_handlers("fichas");
+        server.shutdown().await;
+        drop((level, server));
+
+        let server = test_support::server(&folder).await.unwrap();
+        let note = server.worlds.load()[0]
+            .level
+            .get_or_fetch_chunk(CHUNK, |chunk| chunk.get_custom_data("test", "note"))
+            .await;
+        assert_eq!(note, Some(NbtTag::String("one".into())));
+        server.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
