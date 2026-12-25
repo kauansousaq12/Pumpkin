@@ -108,9 +108,19 @@ impl LevelTime {
     #[must_use]
     pub fn for_dimension(dimension: &Dimension, level_data: &LevelData) -> Self {
         let mut level_time = Self::new();
-        if *dimension == Dimension::OVERWORLD {
-            level_time.load_from(level_data.day_time, 0);
-        }
+        // Vanilla shares the game time between dimensions. A world saved without it starts at
+        // the day time, which advanced alongside it, so stored timestamps stay in the past.
+        let world_age = if level_data.game_time > 0 {
+            level_data.game_time
+        } else {
+            level_data.day_time.max(0)
+        };
+        let time_of_day = if *dimension == Dimension::OVERWORLD {
+            level_data.day_time
+        } else {
+            0
+        };
+        level_time.load_from(time_of_day, world_age);
         level_time
     }
 
@@ -340,6 +350,24 @@ pub fn calculate_celestial_angle(time_of_day: i64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_age_continues_across_restarts_in_every_dimension() {
+        let mut level_data = LevelData::default(pumpkin_util::world_seed::Seed(0));
+        level_data.day_time = 50_000;
+
+        // A world saved without a game time must not go back to 0.
+        for dimension in [Dimension::OVERWORLD, Dimension::THE_NETHER] {
+            let age = LevelTime::for_dimension(&dimension, &level_data).world_age;
+            assert_eq!(age, 50_000);
+        }
+
+        level_data.game_time = 123;
+        let overworld = LevelTime::for_dimension(&Dimension::OVERWORLD, &level_data);
+        assert_eq!((overworld.time_of_day, overworld.world_age), (50_000, 123));
+        let nether = LevelTime::for_dimension(&Dimension::THE_NETHER, &level_data);
+        assert_eq!((nether.time_of_day, nether.world_age), (0, 123));
+    }
     use crate::world::time::ClockInstance;
 
     #[test]
