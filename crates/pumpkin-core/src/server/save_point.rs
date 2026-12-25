@@ -749,14 +749,20 @@ mod tests {
         server.shutdown().await;
     }
 
+    fn set_world_age(server: &Arc<Server>, age: i64) {
+        server.worlds.load()[0].level_time.lock().unwrap().world_age = age;
+    }
+
     /// Saves "one", then dies before, during or after the point that carries "two".
     async fn die_at(stage: &str, folder: &Path) {
         let server = test_support::server_at(folder).await.unwrap();
         let chunk = loaded_chunk(&server);
         note(&chunk, "one");
+        set_world_age(&server, 1000);
         let point = SavePoints::copy(&server).await;
         SavePoints::write(&server, point).await;
         note(&chunk, "two");
+        set_world_age(&server, 2000);
         if stage == "unload" {
             unload(&server, chunk.clone()).await;
         }
@@ -833,6 +839,9 @@ mod tests {
                 .get_or_fetch_chunk(CHUNK, |chunk| chunk.get_custom_data("test", "note"))
                 .await;
             assert_eq!(note, Some(NbtTag::String(expected.into())), "{stage}");
+            // Ahead of the point is harmless, behind it is not.
+            let age = world.get_world_age();
+            assert!(age >= 1000 * number as i64, "{stage}: {age}");
             server.shutdown().await;
         }
     }
