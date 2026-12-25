@@ -1,3 +1,4 @@
+mod cancelled_hand_actions;
 mod late_peaceful_tests;
 mod tnt_bench;
 
