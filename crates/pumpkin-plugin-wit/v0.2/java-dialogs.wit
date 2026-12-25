@@ -70,12 +70,14 @@ interface java-dialogs {
         initial-index: u32,
     }
 
-    /// Defines what happens after a dialog is closed.
+    /// What the client does with the dialog after a button is clicked.
     enum after-action {
-        /// Returns the player to the previous screen (e.g., keeping an inventory open).
-        peek,
-        /// Closes all open screens.
-        pop,
+        /// Closes it. The game's default.
+        close,
+        /// Keeps it open. The game then requires it not to pause, which the server sets.
+        none,
+        /// Shows a waiting screen until the server sends something.
+        wait-for-response,
     }
 
     /// Represents a clickable button in a dialog.

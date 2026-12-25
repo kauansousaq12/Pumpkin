@@ -3,6 +3,7 @@ use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_util::text::TextComponent;
 
 use crate::ser::{NetworkReadSliceExt, NetworkWriteExt, WritingError};
+use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_util::version::JavaMinecraftVersion;
 
 pub struct DialogNBT<'a>(pub DialogNBTSource<'a>);
@@ -107,6 +108,34 @@ pub struct DialogLink {
     pub url: String,
 }
 
+/// Reads a dialog a plugin built itself: one unnamed NBT compound in the server's format.
+/// Only the framing, the size and the presence of `type` are checked; the client rejects
+/// anything else that is not a dialog.
+pub fn parse_dialog_nbt(bytes: &[u8]) -> Result<NbtCompound, String> {
+    // Room for the packet id, so the packet fits even without compression.
+    let limit = crate::MAX_PACKET_SIZE as usize - 16;
+    if bytes.len() > limit {
+        return Err(format!(
+            "dialog NBT has {} bytes, the packet allows {limit}",
+            bytes.len()
+        ));
+    }
+    let mut rest = bytes;
+    let tag = rest
+        .get_nbt_borrowed(&CURRENT_MC_VERSION)
+        .map_err(|error| format!("broken dialog NBT: {error}"))?;
+    let Some(NbtTag::Compound(compound)) = tag else {
+        return Err("dialog NBT is not a compound".to_string());
+    };
+    if !rest.is_empty() {
+        return Err("broken dialog NBT: bytes after the compound".to_string());
+    }
+    if compound.get_string("type").is_none() {
+        return Err("dialog NBT has no `type`".to_string());
+    }
+    Ok(compound)
+}
+
 /// Vanilla `Dialog.WIDTH_CODEC`.
 const MAX_WIDTH: u32 = 1024;
 /// Default of vanilla `TextInput.maxLength`.
@@ -124,6 +153,30 @@ fn typed(name: &str) -> NbtCompound {
 }
 
 impl Dialog {
+    /// What `DialogShowEvent` can tell about a dialog given as NBT: type, titles,
+    /// `after_action` and escape. Body, inputs and buttons stay empty.
+    #[must_use]
+    pub fn summary_from_nbt(nbt: &NbtCompound) -> Self {
+        let text = |key| nbt.get(key).map(TextComponent::from_nbt);
+        let kind = nbt.get_string("type").unwrap_or_default();
+        Self {
+            r#type: if kind.contains(':') {
+                kind.to_string()
+            } else {
+                format!("minecraft:{kind}")
+            },
+            title: text("title").unwrap_or_else(TextComponent::empty),
+            body: Vec::new(),
+            inputs: Vec::new(),
+            buttons: Vec::new(),
+            links: Vec::new(),
+            exit_action: None,
+            after_action: nbt.get_string("after_action").map(ToString::to_string),
+            can_close_with_escape: nbt.get_bool("can_close_with_escape").unwrap_or(true),
+            external_title: text("external_title"),
+        }
+    }
+
     /// Encodes the dialog as vanilla `Dialog.DIRECT_CODEC`.
     fn to_nbt(&self, version: JavaMinecraftVersion) -> Result<NbtCompound, WritingError> {
         let mut nbt = NbtCompound::new();
@@ -133,6 +186,13 @@ impl Dialog {
             nbt.put("external_title", title.to_nbt_tag_for_version(&version));
         }
         nbt.put_bool("can_close_with_escape", self.can_close_with_escape);
+        if let Some(after_action) = &self.after_action {
+            nbt.put_string("after_action", after_action.clone());
+            // Vanilla rejects a dialog that pauses and never leaves the screen.
+            if after_action == "none" {
+                nbt.put_bool("pause", false);
+            }
+        }
 
         let body = self.body.iter().map(|body| body.to_nbt(version));
         nbt.put_list("body", body.collect::<Result<_, _>>()?);
@@ -319,7 +379,10 @@ impl DialogAction {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActionButton, Dialog, DialogAction, DialogInput};
+    use super::{
+        ActionButton, Dialog, DialogAction, DialogInput, DialogNBT, parse_dialog_nbt, typed,
+    };
+    use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
     use pumpkin_util::{text::TextComponent, version::JavaMinecraftVersion::V_26_4};
 
     #[test]
@@ -365,5 +428,46 @@ mod tests {
         // The client rejects a multi action dialog without buttons.
         dialog.buttons.clear();
         assert!(dialog.to_nbt(V_26_4).is_err());
+    }
+
+    #[test]
+    fn plugin_nbt_round_trips_and_truncated_is_refused() {
+        let mut click = NbtCompound::new();
+        click.put_string("action", "custom".to_string());
+        click.put_string("id", "test:hit".to_string());
+        let mut run = NbtCompound::new();
+        run.put_string("text", "hit me".to_string());
+        run.put_compound("click_event", click);
+        let mut body = typed("plain_message");
+        body.put_compound("contents", run);
+        body.put_int("width", 640);
+        let mut dialog = typed("notice");
+        dialog.put_string("title", "title".to_string());
+        dialog.put_string("after_action", "none".to_string());
+        dialog.put_bool("pause", false);
+        dialog.put_list("body", vec![NbtTag::Compound(body)]);
+
+        let mut bytes = Vec::new();
+        DialogNBT::from_nbt(&dialog)
+            .write_packet_data(&mut bytes, &V_26_4)
+            .unwrap();
+        let parsed = parse_dialog_nbt(&bytes).unwrap();
+        let mut again = Vec::new();
+        DialogNBT::from_nbt(&parsed)
+            .write_packet_data(&mut again, &V_26_4)
+            .unwrap();
+        assert_eq!(again, bytes);
+
+        let summary = Dialog::summary_from_nbt(&parsed);
+        assert_eq!(summary.after_action.as_deref(), Some("none"));
+        let written = summary.to_nbt(V_26_4);
+        // A notice without buttons is valid, so the summary also shows `pause` being written.
+        assert_eq!(written.unwrap().get_bool("pause"), Some(false));
+
+        for cut in 0..bytes.len() {
+            assert!(parse_dialog_nbt(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        bytes.push(0);
+        assert!(parse_dialog_nbt(&bytes).is_err());
     }
 }
