@@ -2322,6 +2322,24 @@ impl World {
                         server.save_points.request();
                     }
                     self.level.level_channel.notify();
+                    let world = self.clone();
+                    self.level.spawn_task(async move {
+                        // Portals are only found through these files, so a crash must not
+                        // lose them.
+                        let saved = tokio::task::spawn_blocking(move || {
+                            world
+                                .portal_poi
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .save_all()
+                        })
+                        .await;
+                        match saved {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => error!("Failed to autosave POI: {error}"),
+                            Err(error) => error!("Failed to join the POI autosave: {error}"),
+                        }
+                    });
                     if self.dragon_fight.is_some() {
                         let world = self.clone();
                         self.level.spawn_task(async move {
@@ -7197,8 +7215,11 @@ impl World {
             self.save_block_entities(chunk_pos);
         }
 
-        if let Ok(mut portal_poi) = self.portal_poi.try_lock()
-            && let Err(error) = portal_poi.save_all()
+        if let Err(error) = self
+            .portal_poi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .save_all()
         {
             error!("Failed to save POI: {error}");
         }

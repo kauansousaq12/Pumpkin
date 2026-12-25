@@ -354,7 +354,9 @@ impl PoiRegion {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut file = std::fs::File::create(path)?;
+        // Written aside and renamed, so a crash leaves either the old or the new file.
+        let temp_path = path.with_extension("tmp");
+        let mut file = std::fs::File::create(&temp_path)?;
 
         // Write location table
         for loc in &location_table {
@@ -370,6 +372,9 @@ impl PoiRegion {
         for data in &sector_data {
             file.write_all(data)?;
         }
+        file.sync_data()?;
+        drop(file);
+        std::fs::rename(temp_path, path)?;
 
         self.dirty = false;
         self.dirty_chunks.clear();
