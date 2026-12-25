@@ -52,6 +52,24 @@ struct Point {
         Vec<pumpkin_util::math::vector2::Vector2<i32>>,
     )>,
     error: Option<String>,
+    /// `level.dat` as it was at the copy, so the world age never falls behind the chunks.
+    level: pumpkin_world::world_info::LevelData,
+}
+
+/// Writes `level.dat` and syncs it.
+fn write_level(
+    server: &Server,
+    level: &pumpkin_world::world_info::LevelData,
+) -> Result<(), String> {
+    server
+        .write_world_info(level)
+        .map_err(|err| err.to_string())?;
+    let path = server.basic_config.get_world_path().join("level.dat");
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| err.to_string())
 }
 
 fn read_marker(folder: &Path) -> (u64, u64) {
@@ -177,6 +195,7 @@ impl SavePoints {
             nonce,
             worlds: Vec::new(),
             error: None,
+            level: server.world_info_snapshot(),
         };
         for world in server.worlds.load().iter() {
             match world.copy_for_save_point().await {
@@ -193,6 +212,7 @@ impl SavePoints {
             nonce,
             worlds,
             mut error,
+            level,
         } = point;
         for (world, in_flight) in worlds {
             if let Err(err) = world.level.commit_save_point(in_flight).await {
@@ -205,6 +225,13 @@ impl SavePoints {
         if let Ok(Err(err)) = tokio::task::spawn_blocking(move || overworld.save_scoreboard()).await
         {
             error!("Failed to save scoreboard: {err}");
+        }
+        if error.is_none() {
+            let writer = server.clone();
+            error = match tokio::task::spawn_blocking(move || write_level(&writer, &level)).await {
+                Ok(result) => result.err(),
+                Err(err) => Some(err.to_string()),
+            };
         }
         if error.is_none() {
             let folder = server.save_points.folder.clone();

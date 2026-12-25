@@ -1068,10 +1068,11 @@ impl Server {
     }
 
     pub fn save_world_info(&self) -> Result<(), WorldInfoError> {
-        let _save = self
-            .metadata_save
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.write_world_info(&self.world_info_snapshot())
+    }
+
+    /// What `level.dat` gets if written now.
+    pub(crate) fn world_info_snapshot(&self) -> LevelData {
         let mut level_data = (**self.level_info.load()).clone();
         if let Some(world) = self.worlds.load().iter().find(|world| {
             world.dimension == Dimension::OVERWORLD
@@ -1079,8 +1080,16 @@ impl Server {
         }) {
             level_data.day_time = world.get_time_of_day();
         }
+        level_data
+    }
+
+    pub(crate) fn write_world_info(&self, level_data: &LevelData) -> Result<(), WorldInfoError> {
+        let _save = self
+            .metadata_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.world_info_writer
-            .write_world_info(&level_data, &self.basic_config.get_world_path())
+            .write_world_info(level_data, &self.basic_config.get_world_path())
     }
 
     pub fn reload_datapacks(&self, server: &Arc<Self>) {
