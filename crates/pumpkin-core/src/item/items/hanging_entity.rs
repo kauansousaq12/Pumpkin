@@ -19,6 +19,7 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::painting_variant::PaintingVariant;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::{Block, BlockDirection};
+use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -36,12 +37,23 @@ fn placing_allowed(
     let Some(server) = world.server.upgrade() else {
         return true;
     };
-    let player = world.get_player_by_id(player.entity_id());
-    let event = HangingPlaceEvent::new(entity, player, location, face);
-    !server
+    let placer = world.get_player_by_id(player.entity_id());
+    let event = HangingPlaceEvent::new(entity, placer, location, face);
+    let allowed = !server
         .plugin_manager
         .fire_blocking(&server, event)
-        .cancelled
+        .cancelled;
+    if !allowed {
+        // The client already took the item from the hand that used it.
+        let inventory = player.inventory();
+        for slot in [
+            inventory.get_selected_slot() as usize,
+            PlayerInventory::OFF_HAND_SLOT,
+        ] {
+            player.sync_hand_slot(slot, inventory.get_stack(slot));
+        }
+    }
+    allowed
 }
 
 impl ItemMetadata for HangingEntityItem {

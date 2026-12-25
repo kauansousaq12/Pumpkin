@@ -4,6 +4,7 @@ use super::{Goal, to_goal_ticks};
 use crate::entity::EntityBase;
 use crate::entity::mob::Mob;
 use crate::entity::mob::enderman::EndermanEntity;
+use crate::world::World;
 use crate::world::game_event::GameEventContext;
 use pumpkin_data::BlockStateId;
 use pumpkin_data::game_event::GameEvent;
@@ -23,6 +24,15 @@ impl PickUpBlockGoal {
     }
 }
 
+/// Both the game rule and the server's configuration let endermen change blocks.
+pub(super) fn may_move_blocks(world: &World) -> bool {
+    world.level_info.load().game_rules.mob_griefing
+        && world
+            .server
+            .upgrade()
+            .is_none_or(|server| server.advanced_config.world.enderman_moves_blocks)
+}
+
 impl Goal for PickUpBlockGoal {
     fn can_start(&mut self, mob: &dyn Mob) -> bool {
         let Some(enderman) = self.enderman.upgrade() else {
@@ -34,12 +44,7 @@ impl Goal for PickUpBlockGoal {
 
         let entity = &mob.get_mob_entity().living_entity.entity;
         let world = entity.world.load();
-        if !world.level_info.load().game_rules.mob_griefing
-            || world
-                .server
-                .upgrade()
-                .is_some_and(|server| !server.advanced_config.world.enderman_moves_blocks)
-        {
+        if !may_move_blocks(&world) {
             return false;
         }
 
@@ -113,5 +118,50 @@ impl Goal for PickUpBlockGoal {
             &GameEventContext::new(Some(source), None),
         );
         enderman.set_carried_block(Some(block.default_state.id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_move_blocks;
+    use crate::{server::Server, test_support::TestServer};
+
+    fn server(enderman_moves_blocks: bool) -> TestServer {
+        TestServer::start(async move |dir| {
+            use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
+
+            let basic = BasicConfiguration {
+                default_level_name: dir.path().to_string_lossy().into_owned(),
+                allow_nether: false,
+                allow_end: false,
+                ..BasicConfiguration::default()
+            };
+            let mut advanced = AdvancedConfiguration::default();
+            advanced.networking.bedrock.online_mode = false;
+            advanced.networking.bedrock.authentication.enabled = false;
+            advanced.world.enderman_moves_blocks = enderman_moves_blocks;
+            let telemetry = TelemetryConfig {
+                enabled: false,
+                ..TelemetryConfig::default()
+            };
+            Server::new(
+                basic,
+                advanced,
+                telemetry,
+                crate::data::VanillaData::default(),
+                Vec::new(),
+            )
+            .await
+        })
+        .expect("test server")
+    }
+
+    #[test]
+    fn the_configuration_stops_endermen_from_moving_blocks() {
+        for allowed in [true, false] {
+            let server = server(allowed);
+            let world = server.worlds.load()[0].clone();
+            assert_eq!(may_move_blocks(&world), allowed);
+        }
     }
 }

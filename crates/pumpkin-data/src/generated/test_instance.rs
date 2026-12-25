@@ -24,6 +24,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:arrow_falls_onto_block_below" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/arrow_falls_onto_block_below.json"
         )),
+        "pumpkin:arrow_leaves_protected_frame_item" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/arrow_leaves_protected_frame_item.json"
+        )),
         "pumpkin:auto_command_block_executes_without_redstone" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/auto_command_block_executes_without_redstone.json"
         )),
@@ -201,6 +204,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:dirt_path_turns_to_dirt_under_solid_block" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/dirt_path_turns_to_dirt_under_solid_block.json"
         )),
+        "pumpkin:dispense_event_carries_the_world" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/dispense_event_carries_the_world.json"
+        )),
         "pumpkin:dispenser_and_dropper" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/dispenser_and_dropper.json"
         )),
@@ -324,6 +330,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:hanging_break_can_be_cancelled" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/hanging_break_can_be_cancelled.json"
         )),
+        "pumpkin:hanging_break_names_the_player" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/hanging_break_names_the_player.json"
+        )),
         "pumpkin:hanging_lantern_breaks_when_ceiling_removed" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/hanging_lantern_breaks_when_ceiling_removed.json"
         )),
@@ -386,6 +395,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         )),
         "pumpkin:lantern_on_fence_gate_breaks_when_gate_opens" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/lantern_on_fence_gate_breaks_when_gate_opens.json"
+        )),
+        "pumpkin:lava_onto_water_can_be_cancelled" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/lava_onto_water_can_be_cancelled.json"
         )),
         "pumpkin:lava_source_turned_to_obsidian_by_water" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/lava_source_turned_to_obsidian_by_water.json"
@@ -759,6 +771,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:referenced_environment" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/referenced_environment.json"
         )),
+        "pumpkin:refused_frame_stays_in_hand" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/refused_frame_stays_in_hand.json"
+        )),
         "pumpkin:scaffolding_distance_and_collapse" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/scaffolding_distance_and_collapse.json"
         )),
@@ -1042,6 +1057,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:activator_rail_propagation",
         "pumpkin:allay_interaction",
         "pumpkin:arrow_falls_onto_block_below",
+        "pumpkin:arrow_leaves_protected_frame_item",
         "pumpkin:auto_command_block_executes_without_redstone",
         "pumpkin:bamboo_crimson_warped_doors_redstone",
         "pumpkin:ban_ip_rejects_simulated_players",
@@ -1101,6 +1117,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:detector_rail_powers_adjacent_powered_rail",
         "pumpkin:different_item_entities_do_not_merge",
         "pumpkin:dirt_path_turns_to_dirt_under_solid_block",
+        "pumpkin:dispense_event_carries_the_world",
         "pumpkin:dispenser_and_dropper",
         "pumpkin:dispenser_armor_stand_spawns_entity",
         "pumpkin:dispenser_boat_places_on_water",
@@ -1142,6 +1159,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:guardian_beam_hurts_squid",
         "pumpkin:guardian_thorns_hurt_a_melee_attacker",
         "pumpkin:hanging_break_can_be_cancelled",
+        "pumpkin:hanging_break_names_the_player",
         "pumpkin:hanging_lantern_breaks_when_ceiling_removed",
         "pumpkin:heavy_weighted_pressure_plate_signal_1",
         "pumpkin:honey_block_supports_attached_blocks",
@@ -1163,6 +1181,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:item_entities_merge",
         "pumpkin:item_entities_stack_up_to_combined_count",
         "pumpkin:lantern_on_fence_gate_breaks_when_gate_opens",
+        "pumpkin:lava_onto_water_can_be_cancelled",
         "pumpkin:lava_source_turned_to_obsidian_by_water",
         "pumpkin:leashed_bucket_pickup_cancelled_unleash",
         "pumpkin:leashed_bucket_pickup_respects_unleash",
@@ -1287,6 +1306,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:redstone_wire_strong_power_through_stone",
         "pumpkin:redstone_wire_t_junction",
         "pumpkin:referenced_environment",
+        "pumpkin:refused_frame_stays_in_hand",
         "pumpkin:scaffolding_distance_and_collapse",
         "pumpkin:scoreboard_automatic_criteria",
         "pumpkin:shearing_tool_loot_and_item_events",

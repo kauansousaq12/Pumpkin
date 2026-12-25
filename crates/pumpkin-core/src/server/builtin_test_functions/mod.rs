@@ -128,6 +128,11 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:wolf_armor", wolf::test_wolf_armor);
         register_test_function("pumpkin:fluid_flow_reports_its_source", claims_events::test_fluid_flow_reports_its_source);
         register_test_function("pumpkin:hanging_break_can_be_cancelled", claims_events::test_hanging_break_can_be_cancelled);
+        register_test_function("pumpkin:lava_onto_water_can_be_cancelled", claims_events::test_lava_onto_water_can_be_cancelled);
+        register_test_function("pumpkin:hanging_break_names_the_player", claims_events::test_hanging_break_names_the_player);
+        register_test_function("pumpkin:arrow_leaves_protected_frame_item", claims_events::test_arrow_leaves_protected_frame_item);
+        register_test_function("pumpkin:refused_frame_stays_in_hand", claims_events::test_refused_frame_stays_in_hand);
+        register_test_function("pumpkin:dispense_event_carries_the_world", claims_events::test_dispense_event_carries_the_world);
         register_test_function("pumpkin:shearing_tool_loot_and_item_events", sheep_shearing::test_shearing_tool_loot_and_item_events);
         register_test_function("pumpkin:sign_authorization_click_commands_and_applicators", sign_authorization::test_sign_authorization_click_commands_and_applicators);
         register_test_function("pumpkin:block_tuning_and_invert", block_tuning_and_invert::test_block_tuning_and_invert);

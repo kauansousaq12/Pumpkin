@@ -37,12 +37,7 @@ impl Goal for PlaceBlockGoal {
 
         let entity = &mob.get_mob_entity().living_entity.entity;
         let world = entity.world.load();
-        if !world.level_info.load().game_rules.mob_griefing
-            || world
-                .server
-                .upgrade()
-                .is_some_and(|server| !server.advanced_config.world.enderman_moves_blocks)
-        {
+        if !super::pick_up_block::may_move_blocks(&world) {
             return false;
         }
 
