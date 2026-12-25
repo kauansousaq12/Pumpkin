@@ -1,5 +1,6 @@
 mod cancelled_hand_actions;
 mod late_peaceful_tests;
+mod portal_poi_autosave;
 mod tnt_bench;
 
 #[tokio::test]
