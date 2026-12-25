@@ -1,6 +1,6 @@
 use crate::chunk::format::LightContainer;
 use crate::tick::scheduler::ChunkTickScheduler;
-use palette::{BiomePalette, BlockPalette, has_random_ticking_fluid};
+use palette::{BiomePalette, BlockPalette, SectionBiomePalette, has_random_ticking_fluid};
 use pumpkin_data::block_properties::{blocks_movement, has_random_ticks, is_air};
 use pumpkin_data::chunk::ChunkStatus;
 use pumpkin_data::fluid::Fluid;
@@ -194,6 +194,9 @@ pub struct ChunkEntityData {
     /// Chunk Z
     pub z: i32,
     pub data: std::sync::Mutex<Vec<NbtCompound>>,
+    /// Activation moved the records into the world, so the stored copy no longer matches
+    /// `data` even when both the chunk and the world hold nothing now.
+    pub taken: AtomicBool,
     /// Whether the live entity list is authoritative. Activation consumes `data`, and
     /// unloading restores the saved records and clears this flag.
     pub live: AtomicBool,
@@ -232,7 +235,91 @@ pub struct ChunkSections {
     pub random_tick_sections: RwLock<Option<Box<[RandomTickSectionCache]>>>,
     pub randomly_ticking_mask: RandomTickMask,
     pub biome_sections: RwLock<Box<[BiomePalette]>>,
+    /// The biome of every block, as a vanilla 26.4 save stores it. Chunks generated here have
+    /// none: their block biomes are blended from `biome_sections` when the chunk is sent.
+    pub block_biome_sections: RwLock<Option<Box<[SectionBiomePalette]>>>,
     pub min_y: i32,
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn read<T>(rwlock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    rwlock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl ChunkData {
+    /// Copy of everything a save writes, for a save point: the live chunk is marked clean and
+    /// the copy dirty, so later changes go to the next save. `None` if there is nothing to save.
+    #[must_use]
+    pub fn take_snapshot(&self) -> Option<Self> {
+        // Cleared first: a change made while copying marks the chunk dirty again.
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self {
+            section: ChunkSections {
+                count: self.section.count,
+                block_sections: RwLock::new(read(&self.section.block_sections).clone()),
+                random_tick_sections: RwLock::new(read(&self.section.random_tick_sections).clone()),
+                randomly_ticking_mask: RandomTickMask::from_bits(
+                    self.section.randomly_ticking_mask.load(),
+                ),
+                biome_sections: RwLock::new(read(&self.section.biome_sections).clone()),
+                block_biome_sections: RwLock::new(read(&self.section.block_biome_sections).clone()),
+                min_y: self.section.min_y,
+            },
+            heightmap: std::sync::Mutex::new(lock(&self.heightmap).clone()),
+            x: self.x,
+            z: self.z,
+            block_ticks: self.block_ticks.snapshot(),
+            fluid_ticks: self.fluid_ticks.snapshot(),
+            block_entity_snapshot_revision: AtomicU64::new(
+                self.block_entity_snapshot_revision.load(Ordering::Acquire),
+            ),
+            pending_block_entities: std::sync::Mutex::new(
+                lock(&self.pending_block_entities).clone(),
+            ),
+            light_engine: std::sync::Mutex::new(lock(&self.light_engine).clone()),
+            light_populated: AtomicBool::new(self.light_populated.load(Ordering::Acquire)),
+            status: self.status,
+            blending_data: self.blending_data.clone(),
+            dirty: AtomicBool::new(true),
+            inhabited_time: AtomicU64::new(self.inhabited_time.load(Ordering::Relaxed)),
+            custom_data: std::sync::Mutex::new(lock(&self.custom_data).clone()),
+            sky_light_height_cache: std::sync::atomic::AtomicU32::new(
+                self.sky_light_height_cache.load(Ordering::Relaxed),
+            ),
+            preserved_tags: std::sync::Mutex::new(lock(&self.preserved_tags).clone()),
+            structure_spawn_bounds: StructureSpawnCache::new(
+                self.structure_spawn_bounds.load_full(),
+            ),
+        })
+    }
+}
+
+impl ChunkEntityData {
+    /// Like [`ChunkData::take_snapshot`].
+    #[must_use]
+    pub fn take_snapshot(&self) -> Option<Self> {
+        if self.read_failed.load(Ordering::Acquire) || !self.dirty.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self {
+            x: self.x,
+            z: self.z,
+            data: std::sync::Mutex::new(lock(&self.data).clone()),
+            live: AtomicBool::new(self.live.load(Ordering::Acquire)),
+            taken: false.into(),
+            dirty: AtomicBool::new(true),
+            read_failed: AtomicBool::new(false),
+        })
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -579,6 +666,7 @@ impl ChunkSections {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_sections),
+            block_biome_sections: RwLock::new(None),
             min_y,
         }
     }
@@ -587,6 +675,7 @@ impl ChunkSections {
     pub(crate) fn from_palettes(
         block_sections: Box<[BlockPalette]>,
         biome_sections: Box<[BiomePalette]>,
+        block_biome_sections: Option<Box<[SectionBiomePalette]>>,
         min_y: i32,
     ) -> Self {
         assert_eq!(
@@ -604,6 +693,9 @@ impl ChunkSections {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_sections),
+            block_biome_sections: RwLock::new(
+                block_biome_sections.filter(|sections| sections.len() == count),
+            ),
             min_y,
         }
     }
@@ -837,14 +929,43 @@ impl ChunkSections {
 
         let section_index = relative_y / BiomePalette::SIZE;
         let relative_y = relative_y % BiomePalette::SIZE;
-        if let Some(section) = self
+        // Both locks are held together so two writers can't leave the lists disagreeing.
+        let mut biome_sections = self
             .biome_sections
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(section_index)
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut block_biome_sections = self
+            .block_biome_sections
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(section) = biome_sections.get_mut(section_index) {
             section.set(relative_x, relative_y, relative_z, biome_id);
         }
+
+        if let Some(section) = block_biome_sections
+            .as_mut()
+            .and_then(|sections| sections.get_mut(section_index))
+        {
+            section.fill_cell(relative_x, relative_y, relative_z, biome_id);
+        }
+    }
+
+    /// The stored biome of one block, for chunks that keep one per block.
+    #[must_use]
+    pub fn get_block_biome(&self, relative_x: usize, y: i32, relative_z: usize) -> Option<u8> {
+        let relative_y = usize::try_from(y - self.min_y).ok()?;
+        self.block_biome_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .get(relative_y / SectionBiomePalette::SIZE)
+            .map(|section| {
+                section.get(
+                    relative_x,
+                    relative_y % SectionBiomePalette::SIZE,
+                    relative_z,
+                )
+            })
     }
 
     #[must_use]
@@ -1459,6 +1580,32 @@ mod tests {
         assert_eq!(
             chunk.section.get_noise_biome_quart(-1, max_quart + 10, -1),
             Some(19)
+        );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::ChunkData;
+    use pumpkin_nbt::tag::NbtTag;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_snapshot_does_not_see_later_changes() {
+        let chunk = ChunkData::empty_sync(0, 0);
+        chunk.dirty.store(false, Ordering::Relaxed);
+        assert!(chunk.take_snapshot().is_none());
+
+        chunk.set_custom_data("plugin", "note", NbtTag::String("before".into()));
+        let copy = chunk.take_snapshot().expect("dirty chunk");
+        assert!(!chunk.dirty.load(Ordering::Relaxed));
+        assert!(copy.dirty.load(Ordering::Relaxed));
+
+        chunk.set_custom_data("plugin", "note", NbtTag::String("after".into()));
+        assert!(chunk.dirty.load(Ordering::Relaxed));
+        assert_eq!(
+            copy.get_custom_data("plugin", "note"),
+            Some(NbtTag::String("before".into()))
         );
     }
 }

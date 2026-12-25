@@ -2,6 +2,7 @@ use arc_swap::ArcSwap;
 use futures::{FutureExt, future::join_all};
 use loader::{HashedPluginData, LoaderError, PluginLoader, native::NativePluginLoader};
 use pumpkin_config::PluginsConfig;
+use std::collections::BTreeSet;
 use std::{
     any::Any,
     borrow::Cow,
@@ -2254,6 +2255,17 @@ impl PluginManager {
 
         names.sort();
         names
+    }
+
+    /// The plugins with a handler for `E`.
+    pub(crate) fn handler_sources<E: Payload + 'static>(&self) -> BTreeSet<String> {
+        self.handlers
+            .load()
+            .get(E::get_name_static())
+            .into_iter()
+            .flatten()
+            .filter_map(|handler| handler.source().map(str::to_owned))
+            .collect()
     }
 
     /// Takes a plugin's handlers off the map and returns them.
