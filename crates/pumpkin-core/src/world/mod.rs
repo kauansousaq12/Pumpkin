@@ -363,6 +363,100 @@ impl BlockTicksThisTick {
     }
 }
 
+const TICK_REPORT_INTERVAL: usize = 200;
+
+/// Why a tick ran its entities in list order.
+#[derive(Clone, Copy)]
+enum SerialReason {
+    /// Vehicles, minecarts or peaceful despawns.
+    Ordered,
+    Plugin,
+    Mob,
+    ShouldPlan,
+    /// The plan failed because some entity reaches the whole world.
+    Global,
+    GaveUp,
+    RecordPlan,
+}
+
+/// Counters logged every [`TICK_REPORT_INTERVAL`] ticks. They never change how the tick runs.
+#[derive(Default)]
+struct TickReport {
+    since: Option<std::time::Instant>,
+    durations: Vec<std::time::Duration>,
+    entity_time: std::time::Duration,
+    parallel: usize,
+    serial: usize,
+    parallel_ticks: usize,
+    groups: usize,
+    largest: usize,
+    reasons: [u32; 7],
+}
+
+impl TickReport {
+    fn record(
+        &mut self,
+        world: &World,
+        duration: std::time::Duration,
+        entity_time: std::time::Duration,
+        tickable: usize,
+        groups: Option<(usize, usize)>,
+        reason: Option<SerialReason>,
+    ) {
+        let since = *self.since.get_or_insert_with(std::time::Instant::now);
+        self.durations.push(duration);
+        self.entity_time += entity_time;
+        if let Some((count, largest)) = groups {
+            self.parallel += tickable;
+            self.parallel_ticks += 1;
+            self.groups += count;
+            self.largest = self.largest.max(largest);
+        } else {
+            self.serial += tickable;
+        }
+        if let Some(reason) = reason {
+            self.reasons[reason as usize] += 1;
+        }
+        if self.durations.len() < TICK_REPORT_INTERVAL {
+            return;
+        }
+        self.durations.sort_unstable();
+        let ticks = self.durations.len();
+        let ms = |duration: std::time::Duration| duration.as_secs_f64() * 1000.0;
+        let per_tick = |total: usize| total as f64 / ticks as f64;
+        // The first tick of a window started at `since`, so the window holds one interval less.
+        let tps = (ticks - 1) as f64 / since.elapsed().as_secs_f64();
+        let [
+            ordered,
+            plugin,
+            mob,
+            should_plan,
+            global,
+            gave_up,
+            record_plan,
+        ] = self.reasons;
+        tracing::info!(
+            "ISLANDS world={} ticks={ticks} mean_ms={:.3} median_ms={:.3} p99_ms={:.3} max_ms={:.3} tps={tps:.2} entity_ms={:.3} ticked={:.1} parallel={:.1} serial={:.1} groups={:.1} largest={} chunks={} serial_ordered={ordered} serial_plugin={plugin} serial_mob={mob} serial_should_plan={should_plan} serial_global={global} serial_gave_up={gave_up} serial_record_plan={record_plan}",
+            world.dimension.minecraft_name,
+            ms(self.durations.iter().sum::<std::time::Duration>()) / ticks as f64,
+            ms(self.durations[ticks / 2]),
+            ms(self.durations[ticks * 99 / 100]),
+            ms(self.durations[ticks - 1]),
+            ms(self.entity_time) / ticks as f64,
+            per_tick(self.parallel + self.serial),
+            per_tick(self.parallel),
+            per_tick(self.serial),
+            self.groups as f64 / self.parallel_ticks.max(1) as f64,
+            self.largest,
+            world.level.loaded_chunk_count(),
+        );
+        *self = Self {
+            since: Some(std::time::Instant::now()),
+            ..Self::default()
+        };
+    }
+}
+
 #[repr(C)]
 pub struct World {
     /// Represents the World's Unique Identifier
@@ -385,6 +479,7 @@ pub struct World {
     pub entities: ArcSwap<Vec<Arc<dyn EntityBase>>>,
     pub(crate) entity_index: Arc<EntityIndex>,
     island_schedule: std::sync::Mutex<entity_islands::Schedule>,
+    tick_report: std::sync::Mutex<TickReport>,
     pub(crate) random: std::sync::Mutex<LegacyRand>,
     /// The server's scoreboard. Every world shares it, as vanilla's `ServerLevel.getScoreboard`
     /// returns the server's.
@@ -603,6 +698,7 @@ impl World {
             entities: ArcSwap::new(Arc::new(Vec::new())),
             entity_index: Arc::default(),
             island_schedule: std::sync::Mutex::default(),
+            tick_report: std::sync::Mutex::default(),
             random: std::sync::Mutex::new(LegacyRand::from_seed(get_seed())),
             scoreboard,
             worldborder: std::sync::Mutex::new(worldborder),
@@ -1807,7 +1903,9 @@ impl World {
         // Discarding a mob can dismount riders and release a leash at a saved position.
         // Entities that can affect each other tick in list order; separate islands run in
         // parallel.
+        let mut serial_reason = None;
         let islands = if needs_ordered_entity_ticks {
+            serial_reason = Some(SerialReason::Ordered);
             None
         } else {
             self.plan_entity_islands(
@@ -1816,9 +1914,14 @@ impl World {
                 &entities_to_tick,
                 &tickable,
                 &players,
+                &mut serial_reason,
             )
         };
         let used_islands = islands.is_some();
+        let group_shape = islands
+            .as_ref()
+            .map(|plan| (plan.islands.len(), plan.islands.first().map_or(0, Vec::len)));
+        let tickable_count = tickable.len();
         let first_order = self.level.reserve_entity_tick_orders(tickable.len());
         let set_turn_order = |index: usize| {
             order::set_entity_order(Some(first_order + index as u64 * order::ORDERS_PER_ENTITY));
@@ -1989,6 +2092,17 @@ impl World {
         }
 
         let total_elapsed = start.elapsed();
+        self.tick_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(
+                self,
+                total_elapsed,
+                entity_elapsed,
+                tickable_count,
+                group_shape,
+                serial_reason,
+            );
         if total_elapsed.as_millis() > 50 {
             debug!(
                 "Slow Tick [{}ms]: Packets: {:?} | Chunks: {:?} | Players({}): {:?} | Entities({}): {:?} | Block Entities({}): {:?}",
@@ -2012,19 +2126,28 @@ impl World {
         entities_to_tick: &[Arc<dyn EntityBase>],
         tickable: &[&Arc<dyn EntityBase>],
         players: &[Arc<Player>],
+        serial_reason: &mut Option<SerialReason>,
     ) -> Option<entity_islands::Islands> {
-        let plan_islands = !entity_islands::plugins_observe_entity_ticks(plugins)
-            && !tickable.iter().any(|entity| {
-                entity
-                    .get_mob()
-                    .is_some_and(|mob| mob.requires_serial_tick(plugins))
-            })
-            && self
-                .island_schedule
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .should_plan(tickable.len());
-        if plan_islands {
+        *serial_reason = if entity_islands::plugins_observe_entity_ticks(plugins) {
+            Some(SerialReason::Plugin)
+        } else if tickable.iter().any(|entity| {
+            entity
+                .get_mob()
+                .is_some_and(|mob| mob.requires_serial_tick(plugins))
+        }) {
+            Some(SerialReason::Mob)
+        } else if !self
+            .island_schedule
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .should_plan(tickable.len())
+        {
+            Some(SerialReason::ShouldPlan)
+        } else {
+            None
+        };
+        if serial_reason.is_none() {
+            let mut global = false;
             let islands = (|| {
                 let mut passive_writes = Vec::new();
                 let observes_block_writes =
@@ -2048,6 +2171,7 @@ impl World {
                     .zip(tickable)
                     .map(|(report, entity)| report.block_write_check(entity.as_ref()))
                     .collect();
+                global = reports.iter().any(entity_islands::EntityReach::is_global);
                 let mut reaches = entity_islands::resolve(reports, islands_config)?;
                 entity_islands::prune_block_writes(
                     self,
@@ -2091,6 +2215,12 @@ impl World {
                 .record_plan(islands.as_ref().map_or(tickable.len(), |islands| {
                     islands.islands.first().map_or(0, Vec::len)
                 }));
+            *serial_reason = match &islands {
+                None if global => Some(SerialReason::Global),
+                None => Some(SerialReason::GaveUp),
+                Some(_) if !parallel => Some(SerialReason::RecordPlan),
+                Some(_) => None,
+            };
             islands.filter(|_| parallel)
         } else {
             None

@@ -375,6 +375,13 @@ pub(crate) enum BlockWriteCheck {
 }
 
 impl EntityReach {
+    pub(in crate::world) const fn is_global(&self) -> bool {
+        match self {
+            Self::Audited(reach) => reach.global,
+            Self::Conservative(reach) => reach.global,
+        }
+    }
+
     #[must_use]
     pub(crate) fn block_write_check(&self, entity: &dyn EntityBase) -> BlockWriteCheck {
         match self {
