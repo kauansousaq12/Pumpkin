@@ -1,6 +1,6 @@
 use crate::chunk::{
     ChunkData, ChunkHeightmapType, ChunkHeightmaps, ChunkLight, ChunkSections,
-    palette::{BiomePalette, BlockPalette},
+    palette::{BiomePalette, BlockPalette, SectionBiomePalette},
 };
 use crate::generation::biome_coords;
 use crate::tick::scheduler::ChunkTickScheduler;
@@ -225,7 +225,11 @@ impl Chunk {
         }
     }
 
-    fn build_level_sections(proto_chunk: &ProtoChunk, dimension: &Dimension) -> ChunkSections {
+    fn build_level_sections(
+        proto_chunk: &ProtoChunk,
+        dimension: &Dimension,
+        block_biome_sections: Option<Box<[SectionBiomePalette]>>,
+    ) -> ChunkSections {
         let total_sections = dimension.height as usize / BlockPalette::SIZE;
         let biome_min_y = biome_coords::from_block(dimension.min_y);
         let block_sections = (0..total_sections)
@@ -250,7 +254,12 @@ impl Chunk {
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
-        ChunkSections::from_palettes(block_sections, biome_sections, dimension.min_y)
+        ChunkSections::from_palettes(
+            block_sections,
+            biome_sections,
+            block_biome_sections,
+            dimension.min_y,
+        )
     }
 
     fn build_level_heightmaps(proto_chunk: &ProtoChunk, min_y: i32) -> ChunkHeightmaps {
@@ -277,6 +286,43 @@ impl Chunk {
             }
         }
         heightmaps
+    }
+
+    fn build_structure_spawn_bounds(
+        proto_chunk: &ProtoChunk,
+    ) -> arc_swap::ArcSwapOption<crate::chunk::StructureSpawnBounds> {
+        if proto_chunk.stage >= StagedChunkEnum::StructureReferences {
+            let bounds = crate::chunk::ChunkStructureBounds::from_collectors(
+                proto_chunk.x,
+                proto_chunk.z,
+                proto_chunk
+                    .structure_starts
+                    .iter()
+                    .map(|(k, inst)| {
+                        let col = match inst {
+                            crate::generation::structure::structures::StructureInstance::Start(
+                                pos,
+                            ) => pos.collector.as_ref(),
+                            crate::generation::structure::structures::StructureInstance::Reference(
+                                col,
+                            ) => col.as_ref(),
+                        };
+                        (*k, col)
+                    })
+                    .chain(
+                        proto_chunk
+                            .structure_references
+                            .iter()
+                            .map(|(k, col)| (*k, col.as_ref())),
+                    ),
+            );
+            arc_swap::ArcSwapOption::from(Some(Arc::new(crate::chunk::StructureSpawnBounds {
+                source: None,
+                bounds,
+            })))
+        } else {
+            arc_swap::ArcSwapOption::empty()
+        }
     }
 
     pub fn upgrade_to_level_chunk(
@@ -316,10 +362,13 @@ impl Chunk {
         let mut proto_chunk = *proto_chunk_box;
         proto_chunk.store_generation_metadata();
 
-        let sections = Self::build_level_sections(&proto_chunk, dimension);
+        let block_biome_sections = proto_chunk.block_biome_sections.take();
+        let sections = Self::build_level_sections(&proto_chunk, dimension, block_biome_sections);
         let heightmaps = Self::build_level_heightmaps(&proto_chunk, dimension.min_y);
 
         let pending = proto_chunk.take_pending_block_entities();
+
+        let structure_spawn_bounds = Self::build_structure_spawn_bounds(&proto_chunk);
 
         // Move the light data instead of cloning it
         // By taking ownership of proto_chunk, we can move the light data directly
@@ -341,39 +390,6 @@ impl Chunk {
                     .insert(pumpkin_util::math::position::BlockPos::new(x, y, z), nbt);
             }
         }
-
-        let structure_spawn_bounds = if proto_chunk.stage >= StagedChunkEnum::StructureReferences {
-            let bounds = crate::chunk::ChunkStructureBounds::from_collectors(
-                proto_chunk.x,
-                proto_chunk.z,
-                proto_chunk
-                    .structure_starts
-                    .iter()
-                    .map(|(k, inst)| {
-                        let col = match inst {
-                            crate::generation::structure::structures::StructureInstance::Start(
-                                pos,
-                            ) => pos.collector.as_ref(),
-                            crate::generation::structure::structures::StructureInstance::Reference(
-                                col,
-                            ) => col.as_ref(),
-                        };
-                        (*k, col)
-                    })
-                    .chain(
-                        proto_chunk
-                            .structure_references
-                            .iter()
-                            .map(|(k, col)| (*k, col.as_ref())),
-                    ),
-            );
-            arc_swap::ArcSwapOption::from(Some(Arc::new(crate::chunk::StructureSpawnBounds {
-                source: None,
-                bounds,
-            })))
-        } else {
-            arc_swap::ArcSwapOption::empty()
-        };
 
         let chunk = ChunkData {
             light_engine: Mutex::new(light_data),
