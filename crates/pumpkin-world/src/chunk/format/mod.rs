@@ -3470,6 +3470,7 @@ mod tests {
             data: vec![entity].into(),
             live: false.into(),
             dirty: true.into(),
+            read_failed: false.into(),
         };
         for result in [chunk.to_bytes(), chunk.to_pump_bytes(), entities.to_bytes()] {
             assert!(matches!(
