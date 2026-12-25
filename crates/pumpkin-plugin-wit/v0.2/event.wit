@@ -1475,6 +1475,7 @@ interface event {
     }
 
     record block-dispense-event {
+        target-world: %world,
         block-pos: block-pos,
         item-name: string,
         cancelled: bool

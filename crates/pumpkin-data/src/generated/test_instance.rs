@@ -276,6 +276,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:fence_horizontal_connections" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/fence_horizontal_connections.json"
         )),
+        "pumpkin:fluid_flow_reports_its_source" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/fluid_flow_reports_its_source.json"
+        )),
         "pumpkin:fox_berry_harvesting_and_bush_immunity" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/fox_berry_harvesting_and_bush_immunity.json"
         )),
@@ -317,6 +320,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         )),
         "pumpkin:guardian_thorns_hurt_a_melee_attacker" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/guardian_thorns_hurt_a_melee_attacker.json"
+        )),
+        "pumpkin:hanging_break_can_be_cancelled" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/hanging_break_can_be_cancelled.json"
         )),
         "pumpkin:hanging_lantern_breaks_when_ceiling_removed" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/hanging_lantern_breaks_when_ceiling_removed.json"
@@ -1120,6 +1126,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:fence_gate_in_wall_neighbor_update",
         "pumpkin:fence_gate_wooden_variants_redstone",
         "pumpkin:fence_horizontal_connections",
+        "pumpkin:fluid_flow_reports_its_source",
         "pumpkin:fox_berry_harvesting_and_bush_immunity",
         "pumpkin:fox_defends_trusted_player_from_arrow",
         "pumpkin:fox_defends_trusted_player_from_wind_charge",
@@ -1134,6 +1141,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:goat_snaps_horn_on_block",
         "pumpkin:guardian_beam_hurts_squid",
         "pumpkin:guardian_thorns_hurt_a_melee_attacker",
+        "pumpkin:hanging_break_can_be_cancelled",
         "pumpkin:hanging_lantern_breaks_when_ceiling_removed",
         "pumpkin:heavy_weighted_pressure_plate_signal_1",
         "pumpkin:honey_block_supports_attached_blocks",

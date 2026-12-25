@@ -601,7 +601,9 @@ impl CleanupEvent for wit_event::BlockFadeEvent {
 }
 
 impl CleanupEvent for wit_event::BlockDispenseEvent {
-    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+    fn cleanup_event(&self, state: &mut PluginHostState) {
+        cleanup_world(state, &self.target_world);
+    }
 }
 
 impl CleanupEvent for wit_event::BlockExplodeEvent {

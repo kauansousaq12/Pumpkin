@@ -257,6 +257,7 @@ impl FlowingFluid for FlowingLava {
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
+        from: &BlockPos,
         pos: &BlockPos,
         new_props: FlowingFluidProperties,
     ) {
@@ -286,6 +287,6 @@ impl FlowingFluid for FlowingLava {
         }
 
         // Delegate quiescence, replacement and scheduling to the shared helper
-        self.apply_spread(world, fluid, pos, new_props);
+        self.apply_spread(world, fluid, from, pos, new_props);
     }
 }

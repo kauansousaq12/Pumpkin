@@ -443,16 +443,21 @@ impl ToFromWasmEvent for BlockFadeEvent {
 impl ToFromWasmEvent for BlockDispenseEvent {
     type Wit = BlockDispenseEventData;
 
-    fn to_wasm_event(&self, _state: &mut PluginHostState) -> Self::Wit {
+    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
+        let target_world = state
+            .add(self.world.clone())
+            .expect("failed to add world resource");
         Self::Wit {
+            target_world,
             block_pos: to_wasm_block_position(self.block_pos),
             item_name: self.item_name.clone(),
             cancelled: self.cancelled,
         }
     }
 
-    fn from_wasm_event(data: Self::Wit, _state: &mut PluginHostState) -> Self {
+    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
         Self {
+            world: consume_world(state, &data.target_world),
             block_pos: from_wasm_block_position(data.block_pos),
             item_name: data.item_name,
             cancelled: data.cancelled,

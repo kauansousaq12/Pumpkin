@@ -332,6 +332,9 @@ impl EntityBase for PaintingEntity {
         {
             return false;
         }
+        if !super::hanging_break_allowed(&self.entity, cause) {
+            return false;
+        }
         if super::kill_with_damage(self, &self.last_damage, cause) {
             self.drop_painting(cause);
         }
