@@ -116,6 +116,13 @@ impl Ticker {
                 server.tick();
             }
 
+            // Between ticks: nothing moves the world and packets stay queued.
+            if server.save_points.is_due() {
+                server
+                    .runtime
+                    .block_on(crate::server::save_point::SavePoints::run(server));
+            }
+
             if should_tick_game_tests {
                 server
                     .runtime
@@ -146,6 +153,7 @@ impl Ticker {
         }
 
         server.game_test_driver.set_ticker_running(false);
+        server.save_points.ticker_stopped.cancel();
         debug!("Ticker stopped");
     }
 }

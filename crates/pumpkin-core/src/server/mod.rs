@@ -71,6 +71,7 @@ pub mod enchantment;
 mod key_store;
 pub mod perf_profiler;
 pub mod recipe;
+pub mod save_point;
 pub mod scheduler;
 pub mod seasonal_events;
 pub mod server_test_manager;
@@ -212,6 +213,7 @@ pub struct Server {
     #[cfg(test)]
     pub compute_pool: std::sync::LazyLock<Arc<rayon::ThreadPool>>,
     pub management_hub: Arc<crate::net::management::hub::ManagementHub>,
+    pub save_points: save_point::SavePoints,
     /// Cancelled when this server should stop. A child of [`crate::STOP_INTERRUPT`], so a
     /// process-wide stop reaches it, while an integrated server can stop without ending the
     /// process.
@@ -259,6 +261,10 @@ impl Server {
         );
 
         let world_path = basic_config.get_world_path();
+        let save_points = save_point::SavePoints::new(
+            world_path.clone(),
+            Duration::from_secs(advanced_config.world.save_point_confirm_secs),
+        );
 
         let block_registry = super::block::registry::default_registry();
 
@@ -470,6 +476,7 @@ impl Server {
             world_info_writer: Arc::new(AnvilLevelInfo),
             level_info,
             management_hub,
+            save_points,
             available_update: std::sync::OnceLock::new(),
         };
         let server = Arc::new(server);
@@ -583,6 +590,7 @@ impl Server {
                 }
                 other => WorldInfoError::DeserializationError(other.to_string()),
             })?;
+            level.hold_writes();
             let world = World::load(
                 level,
                 server.level_info.clone(),
@@ -939,6 +947,7 @@ impl Server {
     ) -> Arc<World> {
         let registry = self.block_registry.clone();
         let weak = Arc::downgrade(self);
+        level.hold_writes();
         let mut world = World::load(level, l_info, dimension, registry, weak);
         world.set_world_key(self.created_world_key(&world));
         if let Some(sibling) = self
@@ -1064,10 +1073,11 @@ impl Server {
     }
 
     pub fn save_world_info(&self) -> Result<(), WorldInfoError> {
-        let _save = self
-            .metadata_save
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.write_world_info(&self.world_info_snapshot())
+    }
+
+    /// What `level.dat` gets if written now.
+    pub(crate) fn world_info_snapshot(&self) -> LevelData {
         let mut level_data = (**self.level_info.load()).clone();
         if let Some(world) = self.worlds.load().iter().find(|world| {
             world.dimension == Dimension::OVERWORLD
@@ -1075,8 +1085,16 @@ impl Server {
         }) {
             level_data.day_time = world.get_time_of_day();
         }
+        level_data
+    }
+
+    pub(crate) fn write_world_info(&self, level_data: &LevelData) -> Result<(), WorldInfoError> {
+        let _save = self
+            .metadata_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.world_info_writer
-            .write_world_info(&level_data, &self.basic_config.get_world_path())
+            .write_world_info(level_data, &self.basic_config.get_world_path())
     }
 
     pub fn reload_datapacks(&self, server: &Arc<Self>) {
@@ -1127,6 +1145,7 @@ impl Server {
     pub async fn save_all(&self) -> Result<(), String> {
         self.management_hub.broadcast_server_saving();
 
+        self.save_points.request();
         let mut result = Ok(());
         if let Err(err) = self.save_all_world_info() {
             error!("Failed to save world info: {err}");
@@ -1161,7 +1180,8 @@ impl Server {
         }
 
         for world in self.worlds.load().iter() {
-            if let Err(err) = world.save().await {
+            // Chunks written here would run ahead of the last save point.
+            if let Err(err) = world.save_state(false).await {
                 error!("{err}");
                 result = result.and(Err(err));
             }

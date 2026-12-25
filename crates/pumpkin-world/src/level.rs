@@ -28,6 +28,7 @@ use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_util::world_seed::Seed;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -97,6 +98,9 @@ pub struct Level {
     // from the loaded chunks map and sent to the underlying ChunkIO
     pub loaded_chunks: Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>>,
     pub(crate) io_lock: crate::chunk_system::IOLock,
+    /// A chunk or entity chunk write failed; fails the next save point.
+    pub(crate) write_failed: AtomicBool,
+    abandoned: AtomicBool,
     pub(crate) loaded_chunk_changes: Arc<SegQueue<LoadedChunkChange>>,
     /// Chunks the scheduler can't finish loading for now. It refreshes them every second.
     pub(crate) stalled_chunks: Arc<ArcSwap<FxHashSet<Vector2<i32>>>>,
@@ -457,6 +461,8 @@ impl Level {
             tick_clock: AtomicI64::new(0),
             loaded_chunks: Arc::default(),
             io_lock: Arc::default(),
+            write_failed: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             loaded_chunk_changes: Arc::new(SegQueue::new()),
             stalled_chunks: Arc::default(),
             finishing_veins: Mutex::default(),
@@ -622,6 +628,12 @@ impl Level {
 
         self.tasks.wait().await;
         self.chunk_system_tasks.wait().await;
+
+        // Nothing moves the world any more, so what is still queued can be written.
+        if !self.abandoned.load(Ordering::Acquire) {
+            self.chunk_saver.set_hold(false);
+            self.entity_saver.set_hold(false);
+        }
 
         // save all chunks currently in memory
         let chunks_to_write = self
@@ -1412,11 +1424,119 @@ impl Level {
         .unwrap_or(Block::VOID_AIR.default_state.id)
     }
 
+    /// From now on saves only queue in memory and the region files change at save points
+    /// alone, so disk never holds one chunk newer than the rest.
+    pub fn hold_writes(&self) {
+        self.chunk_saver.set_hold(true);
+        self.entity_saver.set_hold(true);
+    }
+
+    /// The last save point failed: what is queued is never written, not even on shutdown.
+    pub fn abandon_queued_writes(&self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
+
+    /// First half of a save point: copies every dirty chunk and seals the copies together
+    /// with the chunks unloaded since the last point. Call it with the world stopped. It only
+    /// copies memory; nothing is serialized or written.
+    ///
+    /// Returns how many block and entity chunks the point will write.
+    pub async fn copy_for_save_point(&self) -> (usize, usize) {
+        // Listed before looking at the writes in flight: a chunk leaving in between is in one.
+        let terrain: Vec<_> = self
+            .loaded_chunks
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        let entities: Vec<_> = self
+            .loaded_entity_chunks
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        self.wait_for_writes_in_flight().await;
+
+        let hook = self.chunk_save_hook();
+        let terrain = terrain
+            .into_par_iter()
+            .filter_map(|(pos, chunk)| {
+                if let Some(hook) = &hook {
+                    hook.before_chunk_save(&chunk, false);
+                }
+                // A queued chunk that is still loaded could change before it is written.
+                if self.chunk_saver.is_queued(pos) {
+                    chunk.mark_dirty(true);
+                }
+                chunk.take_snapshot().map(|copy| (pos, Arc::new(copy)))
+            })
+            .collect();
+        let entities = entities
+            .into_par_iter()
+            .filter_map(|(pos, chunk)| {
+                if self.entity_saver.is_queued(pos) {
+                    chunk.mark_dirty(true);
+                }
+                chunk.take_snapshot().map(|copy| (pos, Arc::new(copy)))
+            })
+            .collect();
+        (
+            self.chunk_saver.stage(&self.level_folder, terrain),
+            self.entity_saver.stage(&self.level_folder, entities),
+        )
+    }
+
+    /// Waits for the chunk writes already on their way; new ones are not waited for.
+    async fn wait_for_writes_in_flight(&self) {
+        let in_flight: Vec<_> = self
+            .io_lock
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        loop {
+            let notified = self.io_lock.1.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let pending = {
+                let lock = self
+                    .io_lock
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                in_flight.iter().any(|pos| lock.contains_key(pos))
+            };
+            if !pending {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Second half: writes and syncs what the copy sealed. On error the chunks stay queued
+    /// for the next save point.
+    pub async fn commit_save_point(&self) -> Result<(), crate::chunk::ChunkWritingError> {
+        self.chunk_saver.commit().await?;
+        self.entity_saver.commit().await?;
+        // A write outside the save point failed since the last one.
+        if self.write_failed.swap(false, Ordering::AcqRel) {
+            return Err(crate::chunk::ChunkWritingError::IoError(
+                std::io::Error::other("a chunk write failed since the last save point"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Persist loaded terrain and entity records before publishing dependent dimension data.
     pub async fn save_chunk_snapshot(
         &self,
         positions: &[Vector2<i32>],
     ) -> Result<(), crate::chunk::ChunkWritingError> {
+        if self.abandoned.load(Ordering::Acquire) {
+            return Err(crate::chunk::ChunkWritingError::IoError(
+                std::io::Error::other("chunk writes were abandoned by a failed save point"),
+            ));
+        }
         let hook = self.chunk_save_hook();
         let mut terrain = Vec::new();
         let mut entities = Vec::new();
@@ -1473,6 +1593,7 @@ impl Level {
             .await
         {
             error!("Failed writing Chunk to disk {error}");
+            self.write_failed.store(true, Ordering::Release);
         }
     }
 
@@ -1490,6 +1611,7 @@ impl Level {
             .await
         {
             error!("Failed writing Chunk to disk {error}");
+            self.write_failed.store(true, Ordering::Release);
         }
     }
 

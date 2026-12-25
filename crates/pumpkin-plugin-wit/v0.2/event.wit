@@ -398,6 +398,19 @@ interface event {
         tick: s32
     }
 
+    /// The world is stopped and about to be copied. Read here what has to match it.
+    record save-point-started-event {
+        number: u64,
+        nonce: u64
+    }
+
+    /// Fired once for every started save point. `error` is none when it is on disk.
+    record save-point-finished-event {
+        number: u64,
+        nonce: u64,
+        error: option<string>
+    }
+
     record server-tick-end-event {
         tick: s32,
         duration-nanos: s64
@@ -2486,6 +2499,10 @@ interface event {
 
         get-server-tick-end: func() -> result<server-tick-end-event>;
         set-server-tick-end: func(data: server-tick-end-event) -> result;
+
+        /// Delivered to the handlers of `register-save-point-handler`.
+        get-save-point-started: func() -> result<save-point-started-event>;
+        get-save-point-finished: func() -> result<save-point-finished-event>;
 
         get-tab-complete: func() -> result<tab-complete-event>;
         set-tab-complete: func(data: tab-complete-event) -> result;

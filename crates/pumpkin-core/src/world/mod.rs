@@ -26,6 +26,7 @@ use pumpkin_world::world_info::data_files::{read_forced_chunks, read_raids, read
 use rayon::prelude::*;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, RwLock, Weak};
+use std::time::{Duration, Instant};
 use std::{collections::HashMap, sync::atomic::Ordering};
 use tracing::{debug, error, info, trace, warn};
 
@@ -2280,7 +2281,9 @@ impl World {
             if self.level.autosave_ticks > 0 && self.level.save_enabled.load(Relaxed) {
                 let autosave = self.level.autosave_ticks as i64;
                 if autosave > 0 && level_time.world_age % autosave == 0 {
-                    self.level.should_save.store(true, Relaxed);
+                    if let Some(server) = self.server.upgrade() {
+                        server.save_points.request();
+                    }
                     self.level.level_channel.notify();
                     if self.dragon_fight.is_some() {
                         let world = self.clone();
@@ -7036,7 +7039,24 @@ impl World {
         .map_err(|err| format!("Dimension save task failed: {err}"))?
     }
 
+    /// Copies the entities and dirty chunks of this dimension for a save point. Nothing may
+    /// tick the world meanwhile. Returns how many block and entity chunks the point writes
+    /// and how long the entities took.
+    pub(crate) async fn copy_for_save_point(&self) -> Result<(usize, usize, Duration), String> {
+        let _unloads = self.level.hold_unloads();
+        let started = Instant::now();
+        self.snapshot_entities(true, &[]).await?;
+        let entities = started.elapsed();
+        let (terrain, entity_chunks) = self.level.copy_for_save_point().await;
+        Ok((terrain, entity_chunks, entities))
+    }
+
     pub async fn save(&self) -> Result<(), String> {
+        self.save_state(true).await
+    }
+
+    /// `write_chunks` is false when a save point takes care of the chunks.
+    pub(crate) async fn save_state(&self, write_chunks: bool) -> Result<(), String> {
         self.save_forced_chunks().await;
         let result = self.save_dimension_data(true).await;
 
@@ -7078,9 +7098,11 @@ impl World {
             }
         };
 
-        self.level
-            .should_save
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if write_chunks {
+            self.level
+                .should_save
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.level.level_channel.notify();
 
         if let Err(err) = &custom_result {

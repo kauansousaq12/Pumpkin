@@ -347,6 +347,9 @@ pub async fn io_write_work(
                     .await
                 {
                     error!("Failed to save chunks: {:?}", e);
+                    level
+                        .write_failed
+                        .store(true, std::sync::atomic::Ordering::Release);
                 }
                 false
             }
