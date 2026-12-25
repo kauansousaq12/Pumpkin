@@ -380,6 +380,8 @@ struct TickReport {
     global_types: std::collections::BTreeMap<&'static str, u32>,
     /// Entity types (riders and carts) that forced list order.
     ordered_types: std::collections::BTreeMap<&'static str, u32>,
+    /// Plans that gave up, by the step they stopped in.
+    gave_up_at: std::collections::BTreeMap<&'static str, u32>,
 }
 
 fn join_types(types: &std::collections::BTreeMap<&'static str, u32>) -> String {
@@ -440,7 +442,7 @@ impl TickReport {
             record_plan,
         ] = self.reasons;
         tracing::info!(
-            "ISLANDS world={} ticks={ticks} mean_ms={:.3} median_ms={:.3} p99_ms={:.3} max_ms={:.3} tps={tps:.2} entity_ms={:.3} ticked={:.1} parallel={:.1} serial={:.1} groups={:.1} largest={} chunks={} serial_ordered={ordered} serial_plugin={plugin} serial_mob={mob} serial_should_plan={should_plan} serial_global={global} serial_gave_up={gave_up} serial_record_plan={record_plan} global_types={} ordered_types={}",
+            "ISLANDS world={} ticks={ticks} mean_ms={:.3} median_ms={:.3} p99_ms={:.3} max_ms={:.3} tps={tps:.2} entity_ms={:.3} ticked={:.1} parallel={:.1} serial={:.1} groups={:.1} largest={} chunks={} serial_ordered={ordered} serial_plugin={plugin} serial_mob={mob} serial_should_plan={should_plan} serial_global={global} serial_gave_up={gave_up} serial_record_plan={record_plan} global_types={} ordered_types={} gave_up_at={}",
             world.dimension.minecraft_name,
             ms(self.durations.iter().sum::<std::time::Duration>()) / ticks as f64,
             ms(self.durations[ticks / 2]),
@@ -455,6 +457,7 @@ impl TickReport {
             world.level.loaded_chunk_count(),
             join_types(&self.global_types),
             join_types(&self.ordered_types),
+            join_types(&self.gave_up_at),
         );
         *self = Self {
             since: Some(std::time::Instant::now()),
@@ -2162,6 +2165,8 @@ impl World {
         };
         if serial_reason.is_none() {
             let mut global = false;
+            // The planning step running, to say where a plan gave up.
+            let mut step = "passive_block_writer_needs_serial";
             let islands = (|| {
                 let mut passive_writes = Vec::new();
                 let observes_block_writes =
@@ -2176,6 +2181,7 @@ impl World {
                         passive_writes.push((entity.get_entity().entity_id, reach));
                     }
                 }
+                step = "resolve_budget";
                 let reports: Vec<_> = tickable
                     .par_iter()
                     .map(|entity| entity_islands::EntityReach::of(entity.as_ref(), islands_config))
@@ -2200,6 +2206,7 @@ impl World {
                         .add_global_types(global_types);
                 }
                 let mut reaches = entity_islands::resolve(reports, islands_config)?;
+                step = "block_writes_budget";
                 entity_islands::prune_block_writes(
                     self,
                     &mut reaches,
@@ -2223,6 +2230,7 @@ impl World {
                     .iter()
                     .map(|player| (player.get_entity().entity_id, pickup_body(player).0))
                     .collect();
+                step = "partition_budget";
                 let mut islands = entity_islands::partition_with_passive_writes(
                     &nodes,
                     &idle_entities,
@@ -2244,7 +2252,16 @@ impl World {
                 }));
             *serial_reason = match &islands {
                 None if global => Some(SerialReason::Global),
-                None => Some(SerialReason::GaveUp),
+                None => {
+                    *self
+                        .tick_report
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .gave_up_at
+                        .entry(step)
+                        .or_insert(0) += 1;
+                    Some(SerialReason::GaveUp)
+                }
                 Some(_) if !parallel => Some(SerialReason::RecordPlan),
                 Some(_) => None,
             };
