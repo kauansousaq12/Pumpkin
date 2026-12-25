@@ -727,6 +727,7 @@ impl BlockRegistry {
     ) -> BlockActionResult {
         let pumpkin_block = self.get_pumpkin_block(block.id);
         if let Some(pumpkin_block) = pumpkin_block {
+            world.restore_missing_block_entity(position);
             return pumpkin_block.normal_use(NormalUseArgs {
                 server,
                 world,
