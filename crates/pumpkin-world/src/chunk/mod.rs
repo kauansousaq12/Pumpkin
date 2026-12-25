@@ -235,6 +235,85 @@ pub struct ChunkSections {
     pub min_y: i32,
 }
 
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn read<T>(rwlock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    rwlock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl ChunkData {
+    /// Copy of everything a save writes, for a save point: the live chunk is marked clean and
+    /// the copy dirty, so later changes go to the next save. `None` if there is nothing to save.
+    #[must_use]
+    pub fn take_snapshot(&self) -> Option<Self> {
+        // Cleared first: a change made while copying marks the chunk dirty again.
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self {
+            section: ChunkSections {
+                count: self.section.count,
+                block_sections: RwLock::new(read(&self.section.block_sections).clone()),
+                random_tick_sections: RwLock::new(read(&self.section.random_tick_sections).clone()),
+                randomly_ticking_mask: RandomTickMask::from_bits(
+                    self.section.randomly_ticking_mask.load(),
+                ),
+                biome_sections: RwLock::new(read(&self.section.biome_sections).clone()),
+                min_y: self.section.min_y,
+            },
+            heightmap: std::sync::Mutex::new(lock(&self.heightmap).clone()),
+            x: self.x,
+            z: self.z,
+            block_ticks: self.block_ticks.snapshot(),
+            fluid_ticks: self.fluid_ticks.snapshot(),
+            block_entity_snapshot_revision: AtomicU64::new(
+                self.block_entity_snapshot_revision.load(Ordering::Acquire),
+            ),
+            pending_block_entities: std::sync::Mutex::new(
+                lock(&self.pending_block_entities).clone(),
+            ),
+            light_engine: std::sync::Mutex::new(lock(&self.light_engine).clone()),
+            light_populated: AtomicBool::new(self.light_populated.load(Ordering::Acquire)),
+            status: self.status,
+            blending_data: self.blending_data.clone(),
+            dirty: AtomicBool::new(true),
+            inhabited_time: AtomicU64::new(self.inhabited_time.load(Ordering::Relaxed)),
+            custom_data: std::sync::Mutex::new(lock(&self.custom_data).clone()),
+            sky_light_height_cache: std::sync::atomic::AtomicU32::new(
+                self.sky_light_height_cache.load(Ordering::Relaxed),
+            ),
+            preserved_tags: std::sync::Mutex::new(lock(&self.preserved_tags).clone()),
+            structure_spawn_bounds: StructureSpawnCache::new(
+                self.structure_spawn_bounds.load_full(),
+            ),
+        })
+    }
+}
+
+impl ChunkEntityData {
+    /// Like [`ChunkData::take_snapshot`].
+    #[must_use]
+    pub fn take_snapshot(&self) -> Option<Self> {
+        if self.read_failed.load(Ordering::Acquire) || !self.dirty.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self {
+            x: self.x,
+            z: self.z,
+            data: std::sync::Mutex::new(lock(&self.data).clone()),
+            live: AtomicBool::new(self.live.load(Ordering::Acquire)),
+            dirty: AtomicBool::new(true),
+            read_failed: AtomicBool::new(false),
+        })
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct RandomTickSectionCache {
     pub random_ticking_block_count: u16,
@@ -1460,5 +1539,29 @@ mod tests {
             chunk.section.get_noise_biome_quart(-1, max_quart + 10, -1),
             Some(19)
         );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::ChunkData;
+    use pumpkin_nbt::tag::NbtTag;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_snapshot_does_not_see_later_changes() {
+        let chunk = ChunkData::empty_sync(0, 0);
+        chunk.dirty.store(false, Ordering::Relaxed);
+        assert!(chunk.take_snapshot().is_none());
+
+        chunk.set_custom_data("plugin", "note", NbtTag::String("before".into()));
+        let copy = chunk.take_snapshot().expect("dirty chunk");
+        assert!(!chunk.dirty.load(Ordering::Relaxed));
+        assert!(copy.dirty.load(Ordering::Relaxed));
+        let before = copy.internal_to_bytes().expect("serializes");
+
+        chunk.set_custom_data("plugin", "note", NbtTag::String("after".into()));
+        assert!(chunk.dirty.load(Ordering::Relaxed));
+        assert_eq!(copy.internal_to_bytes().expect("serializes"), before);
     }
 }

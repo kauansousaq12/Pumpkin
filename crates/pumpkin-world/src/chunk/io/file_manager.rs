@@ -375,6 +375,40 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> ChunkFileManager<R, D> {
         }
     }
 
+    /// Queues copies for the next write without touching the disk.
+    fn stage(&self, folder: &LevelFolder, chunks: Vec<(Vector2<i32>, Arc<D>)>) {
+        for (pos, chunk) in chunks {
+            let region = region_of(pos);
+            let entry = self.entry(region, D::file_path(folder, &R::file_name(region)));
+            entry
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(region_chunk_index(pos), chunk);
+        }
+    }
+
+    /// Writes and syncs everything queued or written so far.
+    async fn commit(&self) -> Result<(), ChunkWritingError> {
+        let entries = self.entries();
+        join_all(
+            entries
+                .iter()
+                .map(|entry| entry.save_pending(self.config.clone())),
+        )
+        .await
+        .into_iter()
+        .collect::<Result<(), _>>()?;
+        run_io(move || {
+            entries
+                .iter()
+                .try_for_each(|entry| entry.flush(true, false))
+        })
+        .await
+        .map_err(|err| ChunkWritingError::IoError(std::io::Error::other(err.to_string())))?
+        .map_err(ChunkWritingError::IoError)
+    }
+
     async fn sync_regions(&self, positions: &[Vector2<i32>]) -> Result<(), ChunkWritingError> {
         let regions: rustc_hash::FxHashSet<_> = positions.iter().copied().map(region_of).collect();
         let entries: Vec<_> = self
@@ -699,6 +733,22 @@ pub enum LevelFileIO<D> {
 }
 
 impl<D: SingleChunkDataSerializer> LevelFileIO<D> {
+    pub(crate) fn stage(&self, folder: &LevelFolder, chunks: Vec<(Vector2<i32>, Arc<D>)>) {
+        match self {
+            Self::Linear(io) => io.stage(folder, chunks),
+            Self::Anvil(io) => io.stage(folder, chunks),
+            Self::Pump(io) => io.stage(folder, chunks),
+        }
+    }
+
+    pub(crate) async fn commit(&self) -> Result<(), ChunkWritingError> {
+        match self {
+            Self::Linear(io) => io.commit().await,
+            Self::Anvil(io) => io.commit().await,
+            Self::Pump(io) => io.commit().await,
+        }
+    }
+
     pub(crate) async fn sync_regions(
         &self,
         positions: &[Vector2<i32>],
