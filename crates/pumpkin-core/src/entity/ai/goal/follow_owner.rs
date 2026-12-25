@@ -24,12 +24,17 @@ pub struct FollowOwnerGoal {
 
 impl FollowOwnerGoal {
     pub(crate) fn teleport_if_needed(mob: &dyn Mob) {
-        if let Some(owner) = Self::find_owner(mob)
-            && !Self::unable_to_move_to_owner(mob, Some(&owner))
-            && Self::should_try_teleport_to_owner(mob, &owner)
-        {
+        if let Some(owner) = Self::owner_to_teleport_to(mob) {
             Self::try_teleport_to_owner(mob, &owner);
         }
+    }
+
+    /// The owner this pet would teleport to now, if any.
+    pub(crate) fn owner_to_teleport_to(mob: &dyn Mob) -> Option<Arc<Player>> {
+        Self::find_owner(mob).filter(|owner| {
+            !Self::unable_to_move_to_owner(mob, Some(owner))
+                && Self::should_try_teleport_to_owner(mob, owner)
+        })
     }
     #[must_use]
     pub fn new(speed_modifier: f64, start_distance: f32, stop_distance: f32) -> Box<Self> {
