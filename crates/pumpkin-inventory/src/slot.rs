@@ -279,6 +279,38 @@ impl Slot for NormalSlot {
     }
 }
 
+/// A container slot that only takes what its inventory accepts, like vanilla `ShulkerBoxSlot`.
+pub struct FilteredSlot(NormalSlot);
+
+impl FilteredSlot {
+    #[must_use]
+    pub fn new(inventory: Arc<dyn Inventory>, index: usize) -> Self {
+        Self(NormalSlot::new(inventory, index))
+    }
+}
+
+impl Slot for FilteredSlot {
+    fn get_inventory(&self) -> Arc<dyn Inventory> {
+        self.0.get_inventory()
+    }
+
+    fn get_index(&self) -> usize {
+        self.0.get_index()
+    }
+
+    fn set_id(&self, id: usize) {
+        self.0.set_id(id);
+    }
+
+    fn mark_dirty(&self) {
+        self.0.mark_dirty();
+    }
+
+    fn can_insert(&self, stack: &ItemStack) -> bool {
+        self.0.inventory.is_valid_slot_for(self.0.index, stack)
+    }
+}
+
 /// An armor equipment slot.
 ///
 /// Restricts which items can be placed based on the equipment slot type:
