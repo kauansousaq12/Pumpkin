@@ -358,13 +358,15 @@ impl ItemFrameEntity {
         let Some(server) = world.server.upgrade() else {
             return true;
         };
-        let shooter_uuid = cause
-            .filter(|cause| {
-                source.is_some_and(|source| {
-                    source.get_entity().entity_id != cause.get_entity().entity_id
+        let shooter_uuid = crate::entity::projectile::owner::shooter_uuid(source).or_else(|| {
+            cause
+                .filter(|cause| {
+                    source.is_some_and(|source| {
+                        source.get_entity().entity_id != cause.get_entity().entity_id
+                    })
                 })
-            })
-            .map(|cause| cause.get_entity().entity_uuid);
+                .map(|cause| cause.get_entity().entity_uuid)
+        });
         let event =
             crate::plugin::api::events::entity::entity_damage_by_entity::EntityDamageByEntityEvent {
                 world,
@@ -634,7 +636,7 @@ impl EntityBase for ItemFrameEntity {
             self.drop_item(cause, false);
         } else {
             if super::mob_damage_blocked(&self.entity, cause)
-                || !super::hanging_break_allowed(&self.entity, cause)
+                || !super::hanging_break_allowed(&self.entity, source, cause)
                 || !super::kill_with_damage(self, &self.last_damage, cause)
             {
                 return false;

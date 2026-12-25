@@ -5711,6 +5711,11 @@ impl World {
             !flags.contains(BlockFlags::SKIP_DROPS),
         );
         event.breaker_entity_id = breaker_entity_id;
+        event.shooter_uuid = breaker_entity_id
+            .and_then(|id| self.get_entity_by_id(id))
+            .and_then(|breaker| {
+                crate::entity::projectile::owner::shooter_uuid(Some(breaker.as_ref()))
+            });
         if let Some(server) = self.server.upgrade() {
             event = server.plugin_manager.fire_blocking(&server, event);
         }

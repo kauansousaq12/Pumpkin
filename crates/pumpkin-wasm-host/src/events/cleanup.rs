@@ -855,11 +855,15 @@ impl CleanupEvent for wit_event::VehicleCreateEvent {
 }
 
 impl CleanupEvent for wit_event::VehicleDamageEvent {
-    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+    fn cleanup_event(&self, state: &mut PluginHostState) {
+        cleanup_world(state, &self.target_world);
+    }
 }
 
 impl CleanupEvent for wit_event::VehicleDestroyEvent {
-    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+    fn cleanup_event(&self, state: &mut PluginHostState) {
+        cleanup_world(state, &self.target_world);
+    }
 }
 
 impl CleanupEvent for wit_event::VehicleEnterEvent {

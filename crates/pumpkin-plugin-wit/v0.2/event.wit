@@ -278,6 +278,7 @@ interface event {
         target-world: %world,
         player: option<player>,
         breaker-entity-id: option<s32>,
+        shooter-uuid: option<uuid>,
         block: string,
         block-pos: block-pos,
         exp: u32,
@@ -1557,6 +1558,7 @@ interface event {
         target-world: %world,
         entity-id: s32,
         remover-entity-id: s32,
+        shooter-uuid: option<uuid>,
         cancelled: bool
     }
 
@@ -2004,15 +2006,19 @@ interface event {
     }
 
     record vehicle-damage-event {
+        target-world: %world,
         vehicle-id: s32,
         damage: f32,
         attacker-id: option<s32>,
+        shooter-uuid: option<uuid>,
         cancelled: bool
     }
 
     record vehicle-destroy-event {
+        target-world: %world,
         vehicle-id: s32,
         attacker-id: option<s32>,
+        shooter-uuid: option<uuid>,
         cancelled: bool
     }
 

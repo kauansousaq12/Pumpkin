@@ -25,6 +25,9 @@ pub struct BlockBreakEvent {
     /// support.
     pub breaker_entity_id: Option<i32>,
 
+    /// Who shot the projectile in `breaker_entity_id`.
+    pub shooter_uuid: Option<uuid::Uuid>,
+
     /// The block that is being broken.
     pub block: &'static Block,
 
@@ -63,6 +66,7 @@ impl BlockBreakEvent {
             world,
             player,
             breaker_entity_id: None,
+            shooter_uuid: None,
             block,
             block_position,
             exp,
