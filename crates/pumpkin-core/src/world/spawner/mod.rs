@@ -19,10 +19,14 @@ thread_local! {
 }
 
 /// Whether a test is comparing seeded runs on this thread.
+#[cfg(test)]
 pub(crate) fn is_seeded() -> bool {
-    #[cfg(test)]
-    return SEEDED_SPAWNS.with_borrow(Option::is_some);
-    #[cfg(not(test))]
+    SEEDED_SPAWNS.with_borrow(Option::is_some)
+}
+
+/// Whether a test is comparing seeded runs on this thread.
+#[cfg(not(test))]
+pub(crate) const fn is_seeded() -> bool {
     false
 }
 

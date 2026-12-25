@@ -1204,6 +1204,10 @@ fn choose_spawner<'a, R: rand::Rng + ?Sized>(
 }
 
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one spawn attempt's inputs, each used by a single caller"
+)]
 fn is_valid_spawn_position_for_type(
     world: &Arc<World>,
     around: &SpawnSnapshot,
@@ -1792,6 +1796,7 @@ mod tests {
         use pumpkin_data::BlockState;
         use pumpkin_world::chunk::format::LightContainer;
         use rand::{SeedableRng, rngs::StdRng};
+        use std::fmt::Write as _;
 
         let folder = tempfile::tempdir()?;
         let world = world(&folder);
@@ -1858,19 +1863,16 @@ mod tests {
         }
         SEEDED_SPAWNS.set(None);
 
-        let spawned: String = world
-            .entities
-            .load()
-            .iter()
-            .map(|entity| {
-                let entity = entity.get_entity();
-                let pos = entity.block_pos.load().0;
-                format!(
-                    "{} {} {} {}\n",
-                    entity.entity_type.resource_name, pos.x, pos.y, pos.z
-                )
-            })
-            .collect();
+        let mut spawned = String::new();
+        for entity in world.entities.load().iter() {
+            let entity = entity.get_entity();
+            let pos = entity.block_pos.load().0;
+            writeln!(
+                spawned,
+                "{} {} {} {}",
+                entity.entity_type.resource_name, pos.x, pos.y, pos.z
+            )?;
+        }
         if std::env::var_os("PUMPKIN_RECORD_SPAWNS").is_some() {
             std::fs::write(
                 concat!(
