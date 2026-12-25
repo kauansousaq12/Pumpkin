@@ -851,6 +851,7 @@ const fn to_wasm_interact_action(action: &InteractAction) -> WasmInteractAction 
         InteractAction::LeftClickAir => WasmInteractAction::LeftClickAir,
         InteractAction::RightClickAir => WasmInteractAction::RightClickAir,
         InteractAction::RightClickBlock => WasmInteractAction::RightClickBlock,
+        InteractAction::Physical => WasmInteractAction::Physical,
     }
 }
 
@@ -860,6 +861,7 @@ const fn from_wasm_interact_action(action: WasmInteractAction) -> InteractAction
         WasmInteractAction::LeftClickAir => InteractAction::LeftClickAir,
         WasmInteractAction::RightClickAir => InteractAction::RightClickAir,
         WasmInteractAction::RightClickBlock => InteractAction::RightClickBlock,
+        WasmInteractAction::Physical => InteractAction::Physical,
     }
 }
 

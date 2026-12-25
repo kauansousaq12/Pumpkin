@@ -93,7 +93,7 @@ impl TurtleEggBlock {
     ) {
         if Self::can_destroy_egg(world, entity)
             && (randomness <= 1 || rand::random::<u32>().is_multiple_of(randomness))
-            && crate::block::mob_may_step(world, entity, pos)
+            && crate::block::may_trample(world, entity, pos)
         {
             Self::decrease_eggs(world, pos, state_id, block, entity.get_entity().entity_id);
         }
