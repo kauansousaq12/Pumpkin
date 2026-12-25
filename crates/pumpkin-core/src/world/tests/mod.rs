@@ -707,7 +707,7 @@ enum Ride {
 }
 
 /// Ticks the scenario and returns how often the rider, and a vehicle that stays, ticked.
-/// `serial` adds a minecart, which makes the world tick its entities one by one.
+/// `serial` adds a command block minecart, which makes the world tick its entities one by one.
 #[expect(clippy::too_many_lines, reason = "one flat scenario per case")]
 async fn ride(case: Ride, serial: bool) -> Result<Vec<i32>, Box<dyn std::error::Error>> {
     use crate::entity::{Entity, EntityBase, ai::test_support, r#type::from_type};
@@ -794,7 +794,7 @@ async fn ride(case: Ride, serial: bool) -> Result<Vec<i32>, Box<dyn std::error::
     if serial {
         force(Vector2::new(0, -62));
         spawn(&entity(
-            &EntityType::MINECART,
+            &EntityType::COMMAND_BLOCK_MINECART,
             Vector3::new(8.5, 194.0, -990.5),
         ));
     }
@@ -834,6 +834,118 @@ async fn riders_tick_in_islands_as_they_do_in_series() -> Result<(), Box<dyn std
         if matches!(case, Ride::FromAnotherChunk) {
             assert_eq!(parallel, [3, 3], "{case:?}");
         }
+    }
+    Ok(())
+}
+
+/// What a moving rideable minecart does to its neighbour over two ticks: who rides what,
+/// how often each ticked and the horizontal speeds.
+async fn cart_meets(
+    other_type: &'static pumpkin_data::entity::EntityType,
+    cart_first: bool,
+    serial: bool,
+) -> Result<(bool, [i32; 2], [String; 2]), Box<dyn std::error::Error>> {
+    use crate::entity::{EntityBase, ai::test_support, r#type::from_type};
+    use pumpkin_data::{dimension::Dimension, entity::EntityType};
+    use pumpkin_util::math::vector3::Vector3;
+    use std::{sync::Arc, sync::atomic::Ordering::Relaxed};
+
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    force_test_chunk(&world);
+    let spawn = |entity_type: &'static EntityType, position| -> Arc<dyn EntityBase> {
+        let chunk = BlockPos::floored_v(position).chunk_position();
+        world.level.loaded_chunks.insert(
+            chunk,
+            pumpkin_world::chunk::ChunkData::empty_sync(chunk.x, chunk.y),
+        );
+        world
+            .forced_chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(chunk);
+        let entity = from_type(entity_type, position, &world, Uuid::new_v4());
+        assert!(world.spawn_entity(entity.clone()));
+        entity
+    };
+    let near = Vector3::new(8.5, 194.0, 8.5);
+    let beside = Vector3::new(9.3, 194.0, 8.5);
+    let (cart, other) = if cart_first {
+        let cart = spawn(&EntityType::MINECART, near);
+        (cart, spawn(other_type, beside))
+    } else {
+        let other = spawn(other_type, beside);
+        (spawn(&EntityType::MINECART, near), other)
+    };
+    cart.get_entity()
+        .velocity
+        .store(Vector3::new(0.3, 0.0, 0.0));
+    for index in 1..=16 {
+        spawn(
+            &EntityType::MARKER,
+            Vector3::new(f64::from(index) * 128.0 + 8.5, near.y, near.z),
+        );
+    }
+    if serial {
+        spawn(
+            &EntityType::COMMAND_BLOCK_MINECART,
+            Vector3::new(8.5, 194.0, -990.5),
+        );
+    }
+
+    for _ in 0..2 {
+        server.tick();
+    }
+
+    let planned = world
+        .island_schedule
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .planned_entity_count();
+    assert_eq!(planned == 0, serial, "planned {planned}");
+    let pair = [&cart, &other].map(|entity| entity.get_entity());
+    let result = (
+        pair[1].has_vehicle(),
+        pair.map(|entity| entity.tick_count.load(Relaxed)),
+        pair.map(|entity| {
+            let velocity = entity.velocity.load();
+            format!("{:.4} {:.4}", velocity.x, velocity.z)
+        }),
+    );
+    server.shutdown().await;
+    Ok(result)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rideable_minecarts_board_and_push_in_islands_as_they_do_in_series()
+-> Result<(), Box<dyn std::error::Error>> {
+    use pumpkin_data::entity::EntityType;
+
+    for cart_first in [true, false] {
+        let parallel = cart_meets(&EntityType::PIG, cart_first, false).await?;
+        assert!(
+            parallel.0,
+            "the cart must board the pig, cart first: {cart_first}"
+        );
+        let series = cart_meets(&EntityType::PIG, cart_first, true).await?;
+        assert_eq!(
+            (parallel.0, parallel.1),
+            (series.0, series.1),
+            "{cart_first}"
+        );
+
+        let parallel = cart_meets(&EntityType::CHEST_MINECART, cart_first, false).await?;
+        assert_eq!(
+            parallel,
+            cart_meets(&EntityType::CHEST_MINECART, cart_first, true).await?,
+            "{cart_first}"
+        );
+        assert!(!parallel.0);
+        assert_ne!(
+            parallel.2[1], "0.0000 0.0000",
+            "the cart must push the other"
+        );
     }
     Ok(())
 }
