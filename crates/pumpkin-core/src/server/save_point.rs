@@ -317,6 +317,21 @@ mod tests {
         chunk
     }
 
+    /// What unloading does with a dirty chunk, plus the periodic region flush. A later
+    /// load has to see the chunk as it left.
+    async fn unload(server: &Arc<Server>, chunk: Arc<ChunkData>) {
+        let level = server.worlds.load()[0].level.clone();
+        level.loaded_chunks.remove(&CHUNK);
+        let left = chunk.get_custom_data("test", "note");
+        level.write_chunks(vec![(CHUNK, chunk)]).await;
+        level.flush_due_regions().await;
+        level.flush_all_regions().await;
+        let loaded = level
+            .get_or_fetch_chunk(CHUNK, |chunk| chunk.get_custom_data("test", "note"))
+            .await;
+        assert_eq!(loaded, left);
+    }
+
     /// Saves "one", then dies before, during or after the point that carries "two".
     async fn die_at(stage: &str, folder: &Path) {
         let server = test_support::server_at(folder).await.unwrap();
@@ -325,7 +340,10 @@ mod tests {
         let point = SavePoints::copy(&server).await;
         SavePoints::write(&server, point).await;
         note(&chunk, "two");
-        if stage == "before" {
+        if stage == "unload" {
+            unload(&server, chunk.clone()).await;
+        }
+        if stage == "before" || stage == "unload" {
             std::process::abort();
         }
         let point = SavePoints::copy(&server).await;
@@ -333,6 +351,8 @@ mod tests {
             std::process::abort();
         }
         note(&chunk, "three");
+        // Unloaded after the copy: it waits for the next point.
+        unload(&server, chunk).await;
         SavePoints::write(&server, point).await;
         std::process::abort();
     }
@@ -347,6 +367,7 @@ mod tests {
         }
         for (stage, number, expected) in [
             ("before", 1, "one"),
+            ("unload", 1, "one"),
             ("during", 1, "one"),
             ("after", 2, "two"),
         ] {
@@ -359,7 +380,9 @@ mod tests {
                 .env(CHILD, format!("{stage} {}", folder.path().display()))
                 .status()
                 .unwrap();
+            // An assert in the child also fails it, with the test harness exit code.
             assert!(!status.success(), "{stage}: the child must die");
+            assert_ne!(status.code(), Some(101), "{stage}: the child failed a check");
             assert_eq!(read_marker(folder.path()).0, number, "{stage}");
 
             let server = test_support::server(&folder).await.unwrap();
