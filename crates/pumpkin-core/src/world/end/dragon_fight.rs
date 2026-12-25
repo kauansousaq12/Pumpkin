@@ -1960,6 +1960,48 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fight_file_that_fails_after_the_regions_is_finished_from_the_journal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support::server;
+        use crate::server::save_point::{SavePoints, replay_journal};
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_world::{chunk::ChunkData, world_info::data_files::minecraft_data_dir};
+
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.try_create_world_with_seed("arena".into(), Dimension::THE_END, None)?;
+        let chunk = ChunkData::empty_sync(0, 0);
+        chunk.set_custom_data("test", "note", pumpkin_nbt::tag::NbtTag::Int(1));
+        world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+        let file = minecraft_data_dir(&world.level.level_folder.dim_folder).join(SAVE_FILE);
+        // A folder where the fight file goes: the regions are written, then this fails.
+        std::fs::create_dir_all(&file)?;
+        let root = server.worlds.load()[0]
+            .level
+            .level_folder
+            .root_folder
+            .clone();
+        let journal = root.join("pumpkin_save_journal");
+        let regions = &world.level.level_folder.region_folder;
+
+        server.save_points.request();
+        SavePoints::run(&server).await;
+        while server.save_points.last().0 == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(std::fs::read_dir(regions)?.next().is_some());
+        assert!(journal.exists());
+
+        // What a start finds after a crash there.
+        std::fs::remove_dir(&file)?;
+        replay_journal(&root, &server.advanced_config.world.chunk).await?;
+        assert!(file.is_file());
+        assert!(!journal.exists());
+        server.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn dragon_fight_keeps_failed_save_intact() -> Result<(), Box<dyn std::error::Error>> {
         use crate::entity::ai::test_support::server;

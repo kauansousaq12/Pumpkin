@@ -12,6 +12,7 @@
 
 use std::{
     collections::BTreeSet,
+    io::Cursor,
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -19,9 +20,8 @@ use std::{
 };
 
 use pumpkin_config::chunk::ChunkConfig;
-use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_world::{
-    chunk::io::journal::{self, Journal},
+    chunk::io::journal::{self, Journal, SavedData},
     level::replay_save_point,
 };
 use tokio::sync::Notify;
@@ -81,7 +81,7 @@ struct Point {
     nonce: u64,
     worlds: Vec<Arc<crate::world::World>>,
     /// Dragon fights as of the copy, written once the chunks are.
-    fights: Vec<(Arc<crate::world::World>, u64, NbtCompound)>,
+    fights: Vec<(Arc<crate::world::World>, u64, SavedData)>,
     error: Option<String>,
     copied_at: Instant,
     /// `level.dat` as it was at the copy, so the world age never falls behind the chunks.
@@ -143,13 +143,59 @@ fn write_marker(folder: &Path, number: u64, nonce: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+const fn format_name(config: &ChunkConfig) -> &'static str {
+    match config {
+        ChunkConfig::Anvil(_) => "anvil",
+        ChunkConfig::Linear => "linear",
+        ChunkConfig::Pump => "pump",
+    }
+}
+
+fn write_saved_files(files: &[SavedData]) -> Result<(), String> {
+    for file in files {
+        let data = pumpkin_nbt::nbt_compress::read_gzip_compound_tag(Cursor::new(&file.nbt))
+            .map_err(|err| format!("Failed to read {} of the point: {err}", file.name))?;
+        pumpkin_world::world_info::data_files::write_saved_data(
+            &file.dimension_folder,
+            &file.name,
+            data,
+        )
+        .map_err(|err| format!("Failed to save {}: {err}", file.name))?;
+    }
+    Ok(())
+}
+
 /// Finishes a point that a crash interrupted after its journal was in place. Runs before
 /// anything loads a chunk or asks for the last point.
 pub async fn replay_journal(root: &Path, config: &ChunkConfig) -> std::io::Result<()> {
     let path = root.join(JOURNAL);
     let Some(journal) = journal::read(&path, root)? else {
+        if path.exists() {
+            // Renaming into place is atomic, so this is damage, not an unfinished write.
+            let seconds = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let kept = root.join(format!("{JOURNAL}.broken-{seconds}"));
+            std::fs::rename(&path, &kept)?;
+            warn!(
+                "THE SAVE POINT JOURNAL IS DAMAGED and was not applied. The region files may \
+                 hold part of that point. The journal was kept as {} to investigate.",
+                kept.display()
+            );
+        }
         return Ok(());
     };
+    let format = format_name(config);
+    if journal.format != format {
+        return Err(std::io::Error::other(format!(
+            "Save point {number} is only in its journal, taken with the {old} region format, \
+             and the config says {format}. Set type = \"{old}\" under [world.chunk], start the \
+             server once so the journal is applied, stop it, then change the format.",
+            number = journal.number,
+            old = journal.format,
+        )));
+    }
+    let started = Instant::now();
     info!(
         "Finishing save point {} from its journal, the server stopped while writing it",
         journal.number
@@ -157,23 +203,38 @@ pub async fn replay_journal(root: &Path, config: &ChunkConfig) -> std::io::Resul
     replay_save_point(root, config, &journal.worlds)
         .await
         .map_err(std::io::Error::other)?;
+    write_saved_files(&journal.saved_data).map_err(std::io::Error::other)?;
     write_marker(root, journal.number, journal.nonce)?;
-    std::fs::remove_file(path)
+    std::fs::remove_file(path)?;
+    info!(
+        "Save point {} applied from its journal in {:?}",
+        journal.number,
+        started.elapsed()
+    );
+    Ok(())
 }
 
 /// From this rename on the point counts, whatever happens to the server.
 fn write_journal(folder: &Path, journal: &Journal) -> Result<(), String> {
-    let size = journal::write(&folder.join(JOURNAL), journal, folder).map_err(|e| e.to_string())?;
-    info!("Save point {} journal: {size} bytes", journal.number);
+    let started = Instant::now();
+    let (size, compressing) =
+        journal::write(&folder.join(JOURNAL), journal, folder).map_err(|e| e.to_string())?;
+    info!(
+        "Save point {} journal: {size} bytes, compressed in {compressing:?}, written in {:?}",
+        journal.number,
+        started.elapsed().saturating_sub(compressing)
+    );
     Ok(())
 }
 
-/// Writes the regions from the journal's chunks, then the marker, and drops the journal.
+/// Writes the regions and saved data files from the journal, then the marker, and drops the
+/// journal.
 async fn apply(
     server: &Arc<Server>,
     worlds: &[Arc<crate::world::World>],
-    journal: &Journal,
+    journal: Arc<Journal>,
 ) -> Result<(), String> {
+    let started = Instant::now();
     for (world, chunks) in worlds.iter().zip(&journal.worlds) {
         world
             .level
@@ -181,6 +242,15 @@ async fn apply(
             .await
             .map_err(|e| e.to_string())?;
     }
+    let files = journal.clone();
+    tokio::task::spawn_blocking(move || write_saved_files(&files.saved_data))
+        .await
+        .map_err(|e| e.to_string())??;
+    info!(
+        "Save point {} applied in {:?}",
+        journal.number,
+        started.elapsed()
+    );
     hold_for_crash_test(journal.number).await;
     let folder = server.save_points.folder.clone();
     let (number, nonce) = (journal.number, journal.nonce);
@@ -410,8 +480,12 @@ impl SavePoints {
         for world in server.worlds.load().iter() {
             match world.copy_for_save_point().await {
                 Ok((terrain, chunks, took)) => {
-                    if let Some((revision, data)) = world.dragon_fight_for_save_point() {
-                        point.fights.push((world.clone(), revision, data));
+                    match world.dragon_fight_for_save_point() {
+                        Ok(Some((revision, file))) => {
+                            point.fights.push((world.clone(), revision, file));
+                        }
+                        Ok(None) => {}
+                        Err(err) => point.error = Some(err),
                     }
                     terrain_chunks += terrain;
                     entity_chunks += chunks;
@@ -452,10 +526,16 @@ impl SavePoints {
         {
             error!("Failed to save scoreboard: {err}");
         }
+        let (fights, saved_data): (Vec<_>, Vec<_>) = fights
+            .into_iter()
+            .map(|(world, revision, file)| ((world, revision), file))
+            .unzip();
         let mut journal = Journal {
+            format: format_name(&server.advanced_config.world.chunk).into(),
             number,
             nonce,
             worlds: Vec::new(),
+            saved_data,
         };
         // A failed point leaves the region files alone: its chunks stay queued and the next
         // point writes the newest copy of each.
@@ -488,14 +568,11 @@ impl SavePoints {
         // The point counts from here: a failure to apply is finished on the next start, and
         // the next point writes these chunks again.
         if error.is_none() {
-            if let Err(err) = apply(server, &worlds, &journal).await {
+            if let Err(err) = apply(server, &worlds, journal).await {
                 error!("Save point {number} is journaled but not applied yet: {err}");
             } else {
-                // After the chunks: an older fight file is recoverable, a newer one is not.
-                for (world, revision, data) in fights {
-                    if let Err(err) = world.write_dragon_fight(revision, data).await {
-                        error!("Save point {number}: {err}");
-                    }
+                for (world, revision) in fights {
+                    world.dragon_fight_saved(revision);
                 }
             }
         }
@@ -572,6 +649,39 @@ mod tests {
         assert_eq!(loaded, left);
     }
 
+    #[tokio::test]
+    async fn a_damaged_journal_is_kept_aside_and_another_format_stops_the_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(JOURNAL);
+        std::fs::write(&path, b"damaged").unwrap();
+        replay_journal(folder.path(), &ChunkConfig::Pump)
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        let kept = std::fs::read_dir(folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .next()
+            .unwrap();
+        assert_eq!(std::fs::read(kept).unwrap(), b"damaged");
+
+        let journal = Journal {
+            format: "linear".into(),
+            number: 4,
+            nonce: 1,
+            worlds: Vec::new(),
+            saved_data: Vec::new(),
+        };
+        write_journal(folder.path(), &journal).unwrap();
+        let refused = replay_journal(folder.path(), &ChunkConfig::Pump)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("linear"), "{refused}");
+        assert!(path.exists());
+        assert_eq!(read_marker(folder.path()), (0, 0));
+    }
+
     /// Saves "one", then dies before, during or after the point that carries "two".
     async fn die_at(stage: &str, folder: &Path) {
         let server = test_support::server_at(folder).await.unwrap();
@@ -594,6 +704,8 @@ mod tests {
             // The journal is in place; in "committed" the regions are written too.
             let level = server.worlds.load()[0].level.clone();
             let journal = Journal {
+                format: "pump".into(),
+                saved_data: Vec::new(),
                 number: point.number,
                 nonce: point.nonce,
                 worlds: vec![level.prepare_save_point().await.unwrap()],
