@@ -4,6 +4,7 @@ use pumpkin_protocol::java::client::play::{
 };
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::vector3::Vector3;
+use pumpkin_world::world_info::data_files::WorldBorderData;
 
 use crate::entity::Entity;
 use crate::net::java::JavaClient;
@@ -42,8 +43,44 @@ impl Worldborder {
             portal_teleport_boundary: 29_999_984,
             warning_blocks,
             warning_time,
-            damage_per_block: 0.0,
-            buffer: 0.0,
+            damage_per_block: 0.2,
+            buffer: 5.0,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_save_data(data: &WorldBorderData) -> Self {
+        // Pumpkin applies a resize at once, so an unfinished one resumes at its target.
+        let diameter = if data.lerp_time > 0 {
+            data.lerp_target
+        } else {
+            data.size
+        };
+        let mut border = Self::new(
+            data.center_x,
+            data.center_z,
+            diameter,
+            0,
+            data.warning_blocks,
+            data.warning_time,
+        );
+        border.damage_per_block = data.damage_per_block as f32;
+        border.buffer = data.safe_zone as f32;
+        border
+    }
+
+    #[must_use]
+    pub fn to_save_data(&self) -> WorldBorderData {
+        WorldBorderData {
+            center_x: self.center_x,
+            center_z: self.center_z,
+            damage_per_block: f64::from(self.damage_per_block),
+            safe_zone: f64::from(self.buffer),
+            warning_blocks: self.warning_blocks,
+            warning_time: self.warning_time,
+            size: self.new_diameter,
+            lerp_time: 0,
+            lerp_target: self.new_diameter,
         }
     }
 
