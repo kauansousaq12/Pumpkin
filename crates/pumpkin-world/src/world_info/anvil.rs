@@ -272,6 +272,9 @@ fn level_data_from_nbt(data: &NbtCompound, seed: i64) -> LevelData {
             level_data.difficulty_locked = difficulty_locked;
         }
     }
+    if let Some(game_time) = data.get_long("Time") {
+        level_data.game_time = game_time;
+    }
     if let Some(last_played) = data.get_long("LastPlayed") {
         level_data.last_played = last_played;
     }
@@ -339,6 +342,7 @@ fn level_data_to_nbt(info: &LevelData, data: &mut NbtCompound) {
     data.put_byte("Difficulty", info.difficulty as i8);
     data.put_bool("DifficultyLocked", info.difficulty_locked);
     data.put_long("LastPlayed", info.last_played);
+    data.put_long("Time", info.game_time);
     data.put_string("LevelName", info.level_name.clone());
 
     put_spawn(info, data);
@@ -1076,6 +1080,20 @@ mod test {
     }
 
     #[test]
+    fn game_time_survives_a_save() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut info = LevelData::default(Seed(1));
+        info.game_time = 777_000;
+
+        AnvilLevelInfo
+            .write_world_info(&info, temp_dir.path())
+            .unwrap();
+        let reloaded = AnvilLevelInfo.read_world_info(temp_dir.path()).unwrap();
+
+        assert_eq!(reloaded.game_time, 777_000);
+    }
+
+    #[test]
     fn round_trip_level_dat() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -1177,6 +1195,7 @@ mod test {
             enabled_features_missing: false,
             data_version: 4189,
             day_time: 1727,
+            game_time: 0,
             difficulty: Difficulty::Normal,
             difficulty_locked: false,
             game_rules: GameRuleRegistry {
