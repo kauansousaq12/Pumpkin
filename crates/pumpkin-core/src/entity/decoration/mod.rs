@@ -22,7 +22,6 @@ use crate::plugin::api::events::hanging::{
     hanging_break::HangingBreakEvent, hanging_break::HangingBreakReason,
     hanging_break_by_entity::HangingBreakByEntityEvent,
 };
-use crate::world::World;
 use crate::world::game_event::GameEventContext;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::game_event::GameEvent;
