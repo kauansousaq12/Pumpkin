@@ -1508,7 +1508,8 @@ interface player {
         show-dialog: async func(dialog: dialog);
 
         /// Shows a dialog given as an unnamed NBT compound, in the format of the server's own
-        /// version. Broken or oversized NBT is an error. `dialog-show-event` only carries the
+        /// version. Broken or oversized NBT is an error, but the content is not checked: a dialog
+        /// that is invalid inside disconnects the client. `dialog-show-event` only carries the
         /// type, titles, `after-action` and escape of such a dialog: it can be cancelled, but
         /// changes to it are ignored.
         show-dialog-nbt: async func(dialog: list<u8>) -> result<_, string>;
