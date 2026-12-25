@@ -55,6 +55,11 @@ impl ServerPlayerData {
         self.extract_data_and_save_player(player)
     }
 
+    #[must_use]
+    pub fn is_save_enabled(&self) -> bool {
+        self.storage.is_save_enabled()
+    }
+
     /// Performs periodic maintenance tasks.
     ///
     /// This function is called synchronously on the server tick loop to check

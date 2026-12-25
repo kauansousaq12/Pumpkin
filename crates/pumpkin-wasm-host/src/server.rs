@@ -81,6 +81,31 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
         })
     }
 
+    fn request_save_point(&mut self, _res: Resource<Server>) -> wasmtime::Result<u64> {
+        Ok(self.require_server()?.save_points.request())
+    }
+
+    fn confirm_save_point(
+        &mut self,
+        _res: Resource<Server>,
+        number: u64,
+        nonce: u64,
+        ok: bool,
+    ) -> wasmtime::Result<()> {
+        let plugin = self
+            .name
+            .clone()
+            .ok_or_else(|| wasmtime::Error::msg("Plugin state uninitialized"))?;
+        self.require_server()?
+            .save_points
+            .confirm(&plugin, number, nonce, ok);
+        Ok(())
+    }
+
+    fn last_save_point(&mut self, _res: Resource<Server>) -> wasmtime::Result<(u64, u64)> {
+        Ok(self.require_server()?.save_points.last())
+    }
+
     fn get_difficulty(&mut self, _res: Resource<Server>) -> wasmtime::Result<Difficulty> {
         let server = self.require_server()?;
 

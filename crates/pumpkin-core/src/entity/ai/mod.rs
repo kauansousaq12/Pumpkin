@@ -29,8 +29,14 @@ pub(crate) mod test_support {
     pub async fn server(
         folder: &tempfile::TempDir,
     ) -> Result<Arc<Server>, pumpkin_world::world_info::WorldInfoError> {
+        server_at(folder.path()).await
+    }
+
+    pub async fn server_at(
+        folder: &std::path::Path,
+    ) -> Result<Arc<Server>, pumpkin_world::world_info::WorldInfoError> {
         let basic_config = BasicConfiguration {
-            default_level_name: folder.path().to_string_lossy().into_owned(),
+            default_level_name: folder.to_string_lossy().into_owned(),
             allow_nether: false,
             allow_end: false,
             allow_chat_reports: false,
