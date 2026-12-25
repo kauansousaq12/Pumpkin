@@ -376,9 +376,28 @@ struct TickReport {
     groups: usize,
     largest: usize,
     reasons: [u32; 7],
+    /// Entity types that reached the whole world, with the most seen in one plan.
+    global_types: std::collections::BTreeMap<&'static str, u32>,
+    /// Entity types (riders and carts) that forced list order.
+    ordered_types: std::collections::BTreeMap<&'static str, u32>,
+}
+
+fn join_types(types: &std::collections::BTreeMap<&'static str, u32>) -> String {
+    types
+        .iter()
+        .map(|(name, count)| format!("{name}:{count}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 impl TickReport {
+    fn add_global_types(&mut self, types: std::collections::BTreeMap<&'static str, u32>) {
+        for (name, count) in types {
+            let most = self.global_types.entry(name).or_default();
+            *most = count.max(*most);
+        }
+    }
+
     fn record(
         &mut self,
         world: &World,
@@ -421,7 +440,7 @@ impl TickReport {
             record_plan,
         ] = self.reasons;
         tracing::info!(
-            "ISLANDS world={} ticks={ticks} mean_ms={:.3} median_ms={:.3} p99_ms={:.3} max_ms={:.3} tps={tps:.2} entity_ms={:.3} ticked={:.1} parallel={:.1} serial={:.1} groups={:.1} largest={} chunks={} serial_ordered={ordered} serial_plugin={plugin} serial_mob={mob} serial_should_plan={should_plan} serial_global={global} serial_gave_up={gave_up} serial_record_plan={record_plan}",
+            "ISLANDS world={} ticks={ticks} mean_ms={:.3} median_ms={:.3} p99_ms={:.3} max_ms={:.3} tps={tps:.2} entity_ms={:.3} ticked={:.1} parallel={:.1} serial={:.1} groups={:.1} largest={} chunks={} serial_ordered={ordered} serial_plugin={plugin} serial_mob={mob} serial_should_plan={should_plan} serial_global={global} serial_gave_up={gave_up} serial_record_plan={record_plan} global_types={} ordered_types={}",
             world.dimension.minecraft_name,
             ms(self.durations.iter().sum::<std::time::Duration>()) / ticks as f64,
             ms(self.durations[ticks / 2]),
@@ -434,6 +453,8 @@ impl TickReport {
             self.groups as f64 / self.parallel_ticks.max(1) as f64,
             self.largest,
             world.level.loaded_chunk_count(),
+            join_types(&self.global_types),
+            join_types(&self.ordered_types),
         );
         *self = Self {
             since: Some(std::time::Instant::now()),
@@ -1885,6 +1906,28 @@ impl World {
         let mut serial_reason = None;
         let islands = if needs_ordered_entity_ticks {
             serial_reason = Some(SerialReason::Ordered);
+            let mut report = self
+                .tick_report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Once per log window: which entity types force list order.
+            if report.ordered_types.is_empty() {
+                let peaceful = self.level_info.load().difficulty == Difficulty::Peaceful;
+                for entity in &tickable {
+                    let base = entity.get_entity();
+                    if base.has_vehicle()
+                        || base.entity_type == &EntityType::MINECART
+                        || base.entity_type == &EntityType::COMMAND_BLOCK_MINECART
+                        || (peaceful && despawns_in_peaceful(entity.as_ref()))
+                    {
+                        *report
+                            .ordered_types
+                            .entry(base.entity_type.resource_name)
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+            drop(report);
             None
         } else {
             self.plan_entity_islands(
@@ -2142,7 +2185,20 @@ impl World {
                     .zip(tickable)
                     .map(|(report, entity)| report.block_write_check(entity.as_ref()))
                     .collect();
-                global = reports.iter().any(entity_islands::EntityReach::is_global);
+                let mut global_types = std::collections::BTreeMap::new();
+                for (report, entity) in reports.iter().zip(tickable) {
+                    if report.is_global() {
+                        let name = entity.get_entity().entity_type.resource_name;
+                        *global_types.entry(name).or_insert(0) += 1;
+                    }
+                }
+                global = !global_types.is_empty();
+                if global {
+                    self.tick_report
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .add_global_types(global_types);
+                }
                 let mut reaches = entity_islands::resolve(reports, islands_config)?;
                 entity_islands::prune_block_writes(
                     self,
