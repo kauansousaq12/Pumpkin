@@ -14,6 +14,9 @@ pub struct EntityExplodeEvent {
     /// The ID of the exploding entity.
     pub entity_id: i32,
 
+    /// Registry name of its type. A TNT or TNT minecart has already left the world.
+    pub entity_type: String,
+
     /// The position where the explosion occurred.
     pub position: Vector3<f64>,
 
@@ -29,6 +32,7 @@ impl EntityExplodeEvent {
     pub const fn new(
         world: Arc<World>,
         entity_id: i32,
+        entity_type: String,
         position: Vector3<f64>,
         yield_rate: f32,
         affected_blocks: Vec<BlockPos>,
@@ -36,6 +40,7 @@ impl EntityExplodeEvent {
         Self {
             world,
             entity_id,
+            entity_type,
             position,
             yield_rate,
             affected_blocks,

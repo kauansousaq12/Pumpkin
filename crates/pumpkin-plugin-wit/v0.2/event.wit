@@ -108,6 +108,7 @@ interface event {
         player: player,
         from-position: position,
         to-position: position,
+        to-world: %world,
         cancelled: bool
     }
 
@@ -622,6 +623,7 @@ interface event {
     record entity-explode-event {
         target-world: %world,
         entity-id: s32,
+        entity-type: string,
         position: position,
         yield-rate: f32,
         affected-blocks: list<block-pos>,
@@ -1547,10 +1549,18 @@ interface event {
         map-id: s32
     }
 
+    enum hanging-break-reason {
+        support,
+        explosion,
+        entity,
+        other,
+    }
+
     record hanging-break-event {
         target-world: %world,
         entity-id: s32,
         remover-entity-id: option<s32>,
+        reason: hanging-break-reason,
         cancelled: bool
     }
 
@@ -1558,7 +1568,6 @@ interface event {
         target-world: %world,
         entity-id: s32,
         remover-entity-id: s32,
-        shooter-uuid: option<uuid>,
         cancelled: bool
     }
 

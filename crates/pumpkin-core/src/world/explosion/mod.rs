@@ -669,6 +669,7 @@ impl<'a> Explosion<'a> {
             crate::plugin::api::events::entity::entity_explode::EntityExplodeEvent::new(
                 world.clone(),
                 source.get_entity().entity_id,
+                source.get_entity().entity_type.resource_name.to_string(),
                 self.pos,
                 yield_rate,
                 blocks,
