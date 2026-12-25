@@ -1,6 +1,14 @@
-//! Save point: the dirty chunks of every dimension are copied while the world is stopped, then
-//! written and synced. A marker with the point number goes to the world folder only after that,
-//! so a plugin can tell which of its own records match what is on disk.
+//! Save points, the moments when the world on disk changes.
+//!
+//! The dirty chunks of every dimension are copied while the world is stopped, then written
+//! and synced. A marker with the point number goes to the world folder only after that, so a
+//! plugin can tell which of its own records match what is on disk. Between points, unloaded
+//! chunks wait in memory.
+//!
+//! Outside the tick, console and RCON commands and player leaves wait for the copy. A plugin
+//! task only waits before it starts: what it does after its first `await` is not held, so a
+//! plugin must not move items between the world and a player outside the tick. A crash in the
+//! middle of a write can still leave part of a point on disk.
 
 use std::{
     io::Write,

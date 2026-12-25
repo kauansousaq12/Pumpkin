@@ -205,6 +205,18 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
         })
     }
 
+    /// The sealed queue, or everything queued gathered into `pending`.
+    fn queue_to_write(&self, sealed_only: bool) -> &Mutex<FxHashMap<usize, Arc<D>>> {
+        if sealed_only {
+            return &self.sealed;
+        }
+        let (mut pending, mut sealed) = self.queues();
+        for (index, chunk) in sealed.drain() {
+            pending.entry(index).or_insert(chunk);
+        }
+        &self.pending
+    }
+
     /// Writes the queued chunks, or with `sealed_only` just those of the save point.
     async fn save_pending(
         self: &Arc<Self>,
@@ -212,15 +224,7 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
         sealed_only: bool,
     ) -> Result<(), ChunkWritingError> {
         let _save = self.save_lock.lock().await;
-        let queue = if sealed_only {
-            &self.sealed
-        } else {
-            let (mut pending, mut sealed) = self.queues();
-            for (index, chunk) in sealed.drain() {
-                pending.entry(index).or_insert(chunk);
-            }
-            &self.pending
-        };
+        let queue = self.queue_to_write(sealed_only);
         if queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
