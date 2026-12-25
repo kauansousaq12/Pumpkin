@@ -11,6 +11,8 @@ pub struct HangingBreakByEntityEvent {
     pub entity: Arc<dyn EntityBase>,
     /// The entity that broke the hanging entity.
     pub remover: Arc<dyn EntityBase>,
+    /// Who shot the projectile that hit it. `remover` is then the shooter, when there is one.
+    pub shooter_uuid: Option<uuid::Uuid>,
 }
 
 impl HangingBreakByEntityEvent {
@@ -19,6 +21,7 @@ impl HangingBreakByEntityEvent {
         Self {
             entity,
             remover,
+            shooter_uuid: None,
             cancelled: false,
         }
     }

@@ -306,22 +306,7 @@ mod tests {
             }
         };
     }
-    /// The by-entity event needs no shooter: its remover already is one.
-    impl EventRwHandler<HangingBreakByEntityEvent> for Shooters {
-        fn handle<'a>(
-            &'a self,
-            _server: &'a Arc<Server>,
-            event: &'a mut HangingBreakByEntityEvent,
-        ) -> BoxFuture<'a, ()> {
-            Box::pin(async move {
-                self.0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(("painting", Some(event.remover.get_entity().entity_uuid)));
-                event.cancelled = true;
-            })
-        }
-    }
+    record!(HangingBreakByEntityEvent, "painting");
     record!(VehicleDamageEvent, "boat");
     record!(BlockBreakEvent, "pot");
 
@@ -421,10 +406,9 @@ mod tests {
 
             let seen =
                 std::mem::take(&mut *shooters.0.lock().unwrap_or_else(PoisonError::into_inner));
-            let remover = uuid.or(Some(arrow.get_entity().entity_uuid));
             assert_eq!(
                 seen,
-                vec![("painting", remover), ("boat", uuid), ("pot", uuid)]
+                vec![("painting", uuid), ("boat", uuid), ("pot", uuid)]
             );
         }
         server.shutdown().await;

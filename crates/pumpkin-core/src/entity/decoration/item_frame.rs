@@ -636,7 +636,7 @@ impl EntityBase for ItemFrameEntity {
             self.drop_item(cause, false);
         } else {
             if super::mob_damage_blocked(&self.entity, cause)
-                || !super::hanging_break_allowed(&self.entity, damage_type, cause)
+                || !super::hanging_break_allowed(&self.entity, damage_type, source, cause)
                 || !super::kill_with_damage(self, &self.last_damage, cause)
             {
                 return false;
