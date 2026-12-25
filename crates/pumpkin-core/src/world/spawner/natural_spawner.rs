@@ -540,6 +540,26 @@ pub fn get_filtered_spawning_categories(
     ret
 }
 
+/// Temporary profiling counters: nanoseconds or counts, drained by `tick_chunks`.
+pub static PERF: [std::sync::atomic::AtomicU64; 12] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub const P_TOTAL: usize = 0;
+pub const P_STATE: usize = 1;
+pub const P_LOOP: usize = 2;
+pub const P_CAP: usize = 3;
+pub const P_POS: usize = 4;
+pub const P_ATTEMPT: usize = 5;
+pub const P_OTHERS: usize = 6;
+pub const P_WEATHER: usize = 7;
+pub const P_CHUNKS: usize = 8;
+pub const P_CHUNKS_NEAR: usize = 9;
+pub const P_ATTEMPTS: usize = 10;
+pub const P_LIST: usize = 11;
+
+pub fn perf_since(slot: usize, start: std::time::Instant) {
+    PERF[slot].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+}
+
 pub fn spawn_for_chunk(
     world: &Arc<World>,
     chunk_pos: Vector2<i32>,
@@ -548,10 +568,27 @@ pub fn spawn_for_chunk(
     spawn_list: &Vec<&'static MobCategory>,
     is_thundering: bool,
 ) {
+    PERF[P_CHUNKS].fetch_add(1, Relaxed);
+    let start = std::time::Instant::now();
+    let near = !spawn_state
+        .local_mob_cap_calculator
+        .get_players_near(world, chunk_pos)
+        .is_empty();
+    perf_since(P_CAP, start);
+    if near {
+        PERF[P_CHUNKS_NEAR].fetch_add(1, Relaxed);
+    }
     for category in spawn_list {
-        if spawn_state.can_spawn_for_category_local(world, category, chunk_pos) {
+        let start = std::time::Instant::now();
+        let can_spawn = spawn_state.can_spawn_for_category_local(world, category, chunk_pos);
+        perf_since(P_CAP, start);
+        if can_spawn {
+            let start = std::time::Instant::now();
             let random_pos = get_random_pos_within(world.min_y, &chunk_pos, chunk);
+            perf_since(P_POS, start);
             if random_pos.0.y > world.min_y {
+                PERF[P_ATTEMPTS].fetch_add(1, Relaxed);
+                let start = std::time::Instant::now();
                 spawn_category_for_position(
                     category,
                     world,
@@ -560,6 +597,7 @@ pub fn spawn_for_chunk(
                     spawn_state,
                     is_thundering,
                 );
+                perf_since(P_ATTEMPT, start);
             }
         }
     }

@@ -1228,11 +1228,13 @@ impl World {
             }
         }
 
+        let start = std::time::Instant::now();
         self.spawn_state.store(Arc::new(SpawnState::new(
             spawnable_chunks,
             &self.entities,
             self,
         )));
+        natural_spawner::perf_since(natural_spawner::P_STATE, start);
     }
 
     fn process_poi_chunks(&self) {
@@ -2535,7 +2537,9 @@ impl World {
 
     #[expect(clippy::too_many_lines)]
     pub fn tick_chunks(self: &Arc<Self>) {
+        use natural_spawner as perf;
         const BATCH_SIZE: usize = 32;
+        let total = std::time::Instant::now();
         let random_tick_speed = self.level_info.load().game_rules.random_tick_speed;
 
         let active_chunks = self
@@ -2664,9 +2668,13 @@ impl World {
         let spawn_list = spawn_list_for_tick(self, &spawn_state, spawn_mobs, spawn_enemies);
 
         // 5. Chunk Weather (thunder, ice, snow, cauldron precipitation)
+        let start = std::time::Instant::now();
         for &chunk_pos in active_chunks.iter() {
             self.tick_chunk_weather(chunk_pos, random_tick_speed);
         }
+        perf::perf_since(perf::P_WEATHER, start);
+        perf::PERF[perf::P_LIST].fetch_add(spawn_list.len() as u64, Relaxed);
+        let start = std::time::Instant::now();
 
         // 6. Vanilla `tickSpawningChunk`: inhabited time, then spawning, in shuffled order.
         let mut spawning_chunks = std::mem::take(
@@ -2687,18 +2695,39 @@ impl World {
             chunk.inhabited_time.fetch_add(1, Relaxed);
             self.tick_spawning_chunk(*pos, chunk, &spawn_list, &spawn_state);
         }
+        perf::perf_since(perf::P_LOOP, start);
         spawning_chunks.clear();
         *self
             .spawning_chunks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = spawning_chunks;
 
+        let start = std::time::Instant::now();
         if spawn_mobs && self.dimension == Dimension::OVERWORLD {
             self.phantom_spawner.tick(self, spawn_enemies);
             self.patrol_spawner.tick(self, spawn_enemies);
             self.cat_spawner.tick(self);
             self.village_siege.tick(self, spawn_enemies);
             self.wandering_trader_spawner.tick(self);
+        }
+        perf::perf_since(perf::P_OTHERS, start);
+        perf::perf_since(perf::P_TOTAL, total);
+        if self.dimension == Dimension::OVERWORLD {
+            static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if TICKS.fetch_add(1, Relaxed) % 200 == 199 {
+                // Per tick: the first eight are milliseconds, the rest are counts.
+                let v: Vec<f64> = perf::PERF
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        a.swap(0, Relaxed) as f64 / 200.0 / if i < 8 { 1e6 } else { 1.0 }
+                    })
+                    .collect();
+                tracing::info!(
+                    "SPAWNPERF spawn_mobs={spawn_mobs} total={:.3} state={:.3} loop={:.3} cap={:.3} pos={:.3} attempt={:.3} others={:.3} weather={:.3} chunks={:.0} near={:.0} attempts={:.1} categories={:.2}",
+                    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]
+                );
+            }
         }
     }
 
