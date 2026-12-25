@@ -66,7 +66,7 @@ impl SlimeEntity {
             return MobEntity::check_mob_spawn_rules(entity_type, world, pos, reason);
         }
 
-        let mut rng = rand::rng();
+        let mut rng = crate::world::spawner::spawn_rng();
         if world
             .get_biome(pos)
             .has_tag(&WorldgenBiome::MINECRAFT_ALLOWS_SURFACE_SLIME_SPAWNS)

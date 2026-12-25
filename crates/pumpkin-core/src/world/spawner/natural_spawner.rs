@@ -141,6 +141,10 @@ impl LocalMobCapCalculator {
                 pos: entity.pos.load(),
             });
         }
+        Self::around(active)
+    }
+
+    fn around(active: Vec<ActiveSpawnPlayer>) -> Self {
         Self {
             player_mob_counts: DashMap::new(),
             players_near_chunk: DashMap::new(),
@@ -441,8 +445,22 @@ impl SpawnState {
         entities: &ArcSwap<Vec<Arc<dyn EntityBase>>>,
         world: &World,
     ) -> Self {
+        Self::counting(
+            chunk_count,
+            entities,
+            world,
+            LocalMobCapCalculator::for_world(world),
+        )
+    }
+
+    /// Counts the mobs against the players `local_mob_cap` knows.
+    fn counting(
+        chunk_count: i32,
+        entities: &ArcSwap<Vec<Arc<dyn EntityBase>>>,
+        world: &World,
+        local_mob_cap: LocalMobCapCalculator,
+    ) -> Self {
         let potential = PotentialCalculator::default();
-        let local_mob_cap = LocalMobCapCalculator::for_world(world);
         let counter = MobCounts::default();
         for entity in entities.load().iter() {
             if let Some(mob) = entity.get_mob()
@@ -570,7 +588,7 @@ pub fn get_random_pos_within(
     chunk_pos: &Vector2<i32>,
     chunk: &Arc<ChunkData>,
 ) -> BlockPos {
-    let mut rng = rng();
+    let mut rng = crate::world::spawner::spawn_rng();
 
     let x = (chunk_pos.x << 4) + rng.random_range(0..16);
     let z = (chunk_pos.y << 4) + rng.random_range(0..16);
@@ -835,7 +853,7 @@ pub fn spawn_category_for_position(
         return;
     }
 
-    let mut rng = rng();
+    let mut rng = crate::world::spawner::spawn_rng();
     let mut cluster_size = 0;
 
     for _ in 0..3 {
@@ -912,8 +930,16 @@ pub fn spawn_category_for_position(
                     });
 
                     if is_valid_for_mob {
-                        group_data =
-                            finalize_spawn(&entity, world, EntitySpawnReason::Natural, group_data);
+                        // Finalizing draws from the mobs' own random source (babies, jockeys),
+                        // which would make a seeded run differ from itself.
+                        if !crate::world::spawner::is_seeded() {
+                            group_data = finalize_spawn(
+                                &entity,
+                                world,
+                                EntitySpawnReason::Natural,
+                                group_data,
+                            );
+                        }
                         cluster_size += 1;
                         group_size += 1;
                         let max_group_size_reached = entity
@@ -1647,5 +1673,119 @@ mod tests {
         assert!(!is_block_dangerous(&EntityType::ZOMBIE, unlit_state));
         assert!(is_block_dangerous(&EntityType::ZOMBIE, lit_state));
         assert!(!is_block_dangerous(&EntityType::BLAZE, lit_state));
+    }
+
+    /// Every mob the spawner creates, in order, from a fixed seed on a fixed world. The list was
+    /// recorded before the attempt steps were made cheaper; regenerate it only for a change that is
+    /// meant to alter natural spawning.
+    #[tokio::test]
+    async fn seeded_spawning_creates_the_same_mobs() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support::world;
+        use crate::world::spawner::SEEDED_SPAWNS;
+        use pumpkin_data::BlockState;
+        use pumpkin_world::chunk::format::LightContainer;
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let floor = world.min_y + 1;
+        let chunks: Vec<Vector2<i32>> = (-3..=3)
+            .flat_map(|x| (-3..=3).map(move |z| Vector2::new(x, z)))
+            .collect();
+        for &pos in &chunks {
+            let chunk = pumpkin_world::chunk::ChunkData::empty_sync(pos.x, pos.y);
+            for biomes in chunk
+                .section
+                .biome_sections
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter_mut()
+            {
+                for cell in 0..64 {
+                    biomes.set(cell % 4, cell / 4 % 4, cell / 16, Biome::PLAINS.id);
+                }
+            }
+            for x in 0..16 {
+                for z in 0..16 {
+                    let block: &BlockState = match (x + z + pos.x.rem_euclid(7) as usize) % 11 {
+                        0 => Block::WATER.default_state,
+                        1 => Block::STONE.default_state,
+                        _ => Block::GRASS_BLOCK.default_state,
+                    };
+                    chunk.set_block_absolute_y(x, floor, z, block.id);
+                    // A roof over part of each chunk, so columns differ in height.
+                    if x < 5 {
+                        chunk.set_block_absolute_y(x, floor + 5, z, Block::STONE.default_state.id);
+                    }
+                }
+            }
+            // Every other chunk is dark, so monsters spawn too.
+            let sky = if (pos.x + pos.y) % 2 == 0 { 15 } else { 0 };
+            *chunk
+                .light_engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                pumpkin_world::chunk::ChunkLight {
+                    sky_light: vec![LightContainer::Empty(sky); 24].into(),
+                    block_light: vec![LightContainer::Empty(0); 24].into(),
+                };
+            chunk.light_populated.store(true, Relaxed);
+            world.level.loaded_chunks.insert(pos, chunk);
+        }
+        *world.active_chunks.write().map_err(|_| "active chunks")? =
+            Arc::new(chunks.iter().copied().collect());
+
+        SEEDED_SPAWNS.set(Some(StdRng::seed_from_u64(26_041)));
+        let categories: Vec<&'static MobCategory> = MobCategory::SPAWNING_CATEGORIES.to_vec();
+        for _ in 0..1500 {
+            let players = test_player(Vector3::new(8.5, f64::from(floor + 1), 8.5));
+            let state = SpawnState::counting(289, &world.entities, &world, players);
+            for &pos in &chunks {
+                let chunk = world
+                    .level
+                    .read_chunk_sync(&pos, Clone::clone)
+                    .ok_or("chunk")?;
+                spawn_for_chunk(&world, pos, &chunk, &state, &categories, false);
+            }
+        }
+        SEEDED_SPAWNS.set(None);
+
+        let spawned: String = world
+            .entities
+            .load()
+            .iter()
+            .map(|entity| {
+                let entity = entity.get_entity();
+                let pos = entity.block_pos.load().0;
+                format!(
+                    "{} {} {} {}\n",
+                    entity.entity_type.resource_name, pos.x, pos.y, pos.z
+                )
+            })
+            .collect();
+        if std::env::var_os("PUMPKIN_RECORD_SPAWNS").is_some() {
+            std::fs::write(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/world/spawner/seeded_spawns.txt"
+                ),
+                &spawned,
+            )?;
+        }
+        assert_eq!(
+            spawned,
+            include_str!("seeded_spawns.txt").replace("\r\n", "\n")
+        );
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    /// The spawner sees a player here without one being connected.
+    fn test_player(pos: Vector3<f64>) -> LocalMobCapCalculator {
+        LocalMobCapCalculator::around(vec![ActiveSpawnPlayer {
+            entity_id: i32::MAX,
+            chunk_pos: BlockPos::floored_v(pos).chunk_position(),
+            pos,
+        }])
     }
 }

@@ -1251,7 +1251,7 @@ impl MobEntity {
         pos: &BlockPos,
         is_thundering: bool,
     ) -> bool {
-        let mut rng = rand::rng();
+        let mut rng = crate::world::spawner::spawn_rng();
         let sky_light = world.get_sky_light_level(pos);
         if sky_light > rng.random_range(0..32) {
             return false;
