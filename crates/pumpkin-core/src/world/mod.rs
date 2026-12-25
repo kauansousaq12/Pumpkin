@@ -1818,6 +1818,7 @@ impl World {
                 &players,
             )
         };
+        let used_islands = islands.is_some();
         let first_order = self.level.reserve_entity_tick_orders(tickable.len());
         let set_turn_order = |index: usize| {
             order::set_entity_order(Some(first_order + index as u64 * order::ORDERS_PER_ENTITY));
@@ -1921,6 +1922,14 @@ impl World {
         order::set_entity_order(None);
         self.order_tick_spawns();
         let entity_elapsed = t_entities.elapsed();
+        if !needs_ordered_entity_ticks && !tickable.is_empty() {
+            let per_entity = entity_elapsed.as_nanos() / tickable.len() as u128;
+            self.island_schedule
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cost
+                .record(used_islands, u64::try_from(per_entity).unwrap_or(u64::MAX));
+        }
 
         // Like vanilla `sendChanges`: before the next tick's packets
         for player in players.iter() {
