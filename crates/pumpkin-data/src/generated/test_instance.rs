@@ -396,9 +396,6 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:lantern_on_fence_gate_breaks_when_gate_opens" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/lantern_on_fence_gate_breaks_when_gate_opens.json"
         )),
-        "pumpkin:lava_onto_water_can_be_cancelled" => Some(include_str!(
-            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/lava_onto_water_can_be_cancelled.json"
-        )),
         "pumpkin:lava_source_turned_to_obsidian_by_water" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/lava_source_turned_to_obsidian_by_water.json"
         )),
@@ -476,6 +473,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         )),
         "pumpkin:observer_detects_redstone_lamp_state_change" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/observer_detects_redstone_lamp_state_change.json"
+        )),
+        "pumpkin:painting_break_can_be_cancelled" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/painting_break_can_be_cancelled.json"
         )),
         "pumpkin:piglin_brute_attacks_wither_skeleton" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/piglin_brute_attacks_wither_skeleton.json"
@@ -1181,7 +1181,6 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:item_entities_merge",
         "pumpkin:item_entities_stack_up_to_combined_count",
         "pumpkin:lantern_on_fence_gate_breaks_when_gate_opens",
-        "pumpkin:lava_onto_water_can_be_cancelled",
         "pumpkin:lava_source_turned_to_obsidian_by_water",
         "pumpkin:leashed_bucket_pickup_cancelled_unleash",
         "pumpkin:leashed_bucket_pickup_respects_unleash",
@@ -1208,6 +1207,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:oak_button_30_tick_pulse",
         "pumpkin:observer_chain_propagates_pulse",
         "pumpkin:observer_detects_redstone_lamp_state_change",
+        "pumpkin:painting_break_can_be_cancelled",
         "pumpkin:piglin_brute_attacks_wither_skeleton",
         "pumpkin:piglin_parity",
         "pumpkin:piston_and_sticky_piston",

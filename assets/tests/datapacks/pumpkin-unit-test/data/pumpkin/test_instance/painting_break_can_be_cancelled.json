@@ -2,7 +2,7 @@
   "type": "minecraft:function",
   "environment": "minecraft:default",
   "structure": "minecraft:empty",
-  "function": "pumpkin:lava_onto_water_can_be_cancelled",
-  "max_ticks": 100,
+  "function": "pumpkin:painting_break_can_be_cancelled",
+  "max_ticks": 20,
   "setup_ticks": 0
 }

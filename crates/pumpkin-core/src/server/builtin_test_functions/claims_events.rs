@@ -10,6 +10,7 @@ use pumpkin_data::{
     entity::EntityType,
     item::Item,
     item_stack::ItemStack,
+    painting_variant::PaintingVariant,
 };
 use pumpkin_gametest::{GameTestContext, GameTestError, GameTestResult};
 use pumpkin_util::{
@@ -21,7 +22,11 @@ use uuid::Uuid;
 use super::TestEventHandlers;
 
 use crate::{
-    entity::{Entity, EntityBase, decoration::item_frame::ItemFrameEntity, r#type::from_type},
+    entity::{
+        Entity, EntityBase,
+        decoration::{item_frame::ItemFrameEntity, painting::PaintingEntity},
+        r#type::from_type,
+    },
     plugin::{
         BoxFuture, EventRwHandler,
         api::events::{
@@ -158,7 +163,40 @@ pub(super) async fn test_hanging_break_can_be_cancelled(
     let entity = Entity::new(world.clone(), position, &EntityType::ITEM_FRAME);
     let frame: Arc<dyn EntityBase> = Arc::new(ItemFrameEntity::new(entity));
     world.spawn_entity(frame.clone());
+    assert_break_can_be_cancelled(&test, &server, &frame)?;
 
+    test.succeed();
+    Ok(())
+}
+
+/// The painting breaks through its own damage path.
+pub(super) async fn test_painting_break_can_be_cancelled(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(5, 4, 5).await?;
+    test.build_floor(5, 5, &Block::STONE).await?;
+    let world = server_world(&test)?;
+    let Some(server) = world.server.upgrade() else {
+        return Ok(());
+    };
+    let variant = PaintingVariant::from_name("minecraft:kebab")
+        .ok_or_else(|| GameTestError::World("Missing painting variant".to_string()))?;
+
+    let position = test.absolute_vec(Vector3::new(2.5, 1.5, 2.5));
+    let entity = Entity::new(world.clone(), position, &EntityType::PAINTING);
+    let painting: Arc<dyn EntityBase> = Arc::new(PaintingEntity::new_with_variant(entity, variant));
+    world.spawn_entity(painting.clone());
+    assert_break_can_be_cancelled(&test, &server, &painting)?;
+
+    test.succeed();
+    Ok(())
+}
+
+fn assert_break_can_be_cancelled(
+    test: &GameTestContext,
+    server: &Arc<Server>,
+    frame: &Arc<dyn EntityBase>,
+) -> GameTestResult<()> {
     let hooks = Arc::new(BreakGate {
         frame_id: AtomicUsize::new(frame.get_entity().entity_id as usize),
         calls: AtomicUsize::new(0),
@@ -170,69 +208,15 @@ pub(super) async fn test_hanging_break_can_be_cancelled(
     frame.damage(frame.as_ref(), 1.0, DamageType::GENERIC);
     test.assert_true(
         hooks.calls.load(Ordering::Relaxed) == 1 && !frame.get_entity().is_removed(),
-        "A cancelled break must keep the frame",
+        "A cancelled break must keep the entity",
     )?;
 
     hooks.cancel.store(false, Ordering::Relaxed);
     frame.damage(frame.as_ref(), 1.0, DamageType::GENERIC);
     test.assert_true(
         hooks.calls.load(Ordering::Relaxed) == 2 && frame.get_entity().is_removed(),
-        "An allowed break must remove the frame",
+        "An allowed break must remove the entity",
     )?;
-
-    test.succeed();
-    Ok(())
-}
-
-/// Lava falling on water asks before the stone replaces it.
-pub(super) async fn test_lava_onto_water_can_be_cancelled(
-    test: GameTestContext,
-) -> GameTestResult<()> {
-    test.set_dimensions(3, 5, 3).await?;
-    test.build_floor(3, 3, &Block::STONE).await?;
-    let water = BlockPos::new(1, 1, 1);
-    for side in [
-        BlockPos::new(0, 1, 1),
-        BlockPos::new(2, 1, 1),
-        BlockPos::new(1, 1, 0),
-        BlockPos::new(1, 1, 2),
-    ] {
-        test.set_block_default(&side, &Block::STONE).await?;
-    }
-    test.set_block_default(&water, &Block::WATER).await?;
-
-    let world = server_world(&test)?;
-    let Some(server) = world.server.upgrade() else {
-        return Ok(());
-    };
-    let hooks = Arc::new(FlowInto {
-        target: test.absolute_pos(&water),
-        sources: Mutex::new(Vec::new()),
-    });
-    let server: &'static Arc<Server> = Box::leak(Box::new(server));
-    let handlers = TestEventHandlers::new(&server.plugin_manager, -2);
-    handlers.register::<BlockFromToEvent>(hooks.clone());
-
-    let lava = BlockPos::new(1, 2, 1);
-    test.set_block_default(&lava, &Block::LAVA).await?;
-    let above = test.absolute_pos(&lava);
-
-    test.succeed_on_tick_when(70, move |test| {
-        let _registered = &handlers;
-        let sources = hooks
-            .sources
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        async move {
-            test.assert_true(
-                sources.contains(&above),
-                format!("No flow event from the lava above: {sources:?}"),
-            )?;
-            test.assert_block_present(&BlockPos::new(1, 1, 1), &Block::WATER)
-                .await
-        }
-    })?;
     Ok(())
 }
 

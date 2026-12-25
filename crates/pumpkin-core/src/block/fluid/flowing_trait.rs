@@ -10,7 +10,7 @@ use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use std::sync::Arc;
 
 /// Asks plugins about fluid flowing from `from` into `to`, which holds `replaced_state_id`.
-pub(super) fn flow_allowed(
+fn flow_allowed(
     world: &Arc<World>,
     from: &BlockPos,
     to: &BlockPos,
