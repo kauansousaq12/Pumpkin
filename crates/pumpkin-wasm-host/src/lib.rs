@@ -1277,4 +1277,16 @@ mod tests {
         assert!(!native_wit_loader.can_load(&wasm_path));
         assert!(!native_wit_loader.can_load(&non_wit_lib));
     }
+
+    /// The WIT change only adds functions, so a plugin built before it must still link.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs PUMPKIN_OLD_PLUGINS, .wasm files built before the save point"]
+    async fn plugins_built_before_the_save_point_still_load() {
+        let paths = std::env::var("PUMPKIN_OLD_PLUGINS").unwrap();
+        let loader = WasmPluginLoader::new(false);
+        for path in paths.split(';') {
+            let loaded = loader.load(std::path::Path::new(path)).await;
+            assert!(loaded.is_ok(), "{path}: {:?}", loaded.err());
+        }
+    }
 }

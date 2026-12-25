@@ -2,11 +2,12 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use futures::future::join_all;
 use pumpkin_util::math::vector2::Vector2;
 use rayon::prelude::*;
@@ -32,9 +33,11 @@ use super::{FileIO, LoadedData, RegionFile, region_chunk_index, region_of, run_c
 /// A region nobody touched for this long is closed, once its staged chunks are written.
 const REGION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub(crate) trait PathFromLevelFolder {
+pub trait PathFromLevelFolder {
     fn file_path(folder: &LevelFolder, file_name: &str) -> PathBuf;
 }
+
+type Queue<'a, D> = std::sync::MutexGuard<'a, FxHashMap<usize, Arc<D>>>;
 
 struct RegionState<R> {
     file: R,
@@ -47,6 +50,8 @@ struct RegionEntry<R, D> {
     path: PathBuf,
     region: Vector2<i32>,
     pending: Mutex<FxHashMap<usize, Arc<D>>>,
+    /// What the running save point writes: queued chunks as they were at its copy.
+    sealed: Mutex<FxHashMap<usize, Arc<D>>>,
     save_lock: tokio::sync::Mutex<()>,
     state: OnceCell<RwLock<RegionState<R>>>,
     /// xxh64 of the NBT last read or staged for each chunk, 0 when unknown. Saving a chunk whose
@@ -62,6 +67,7 @@ impl<R: RegionFile, D> RegionEntry<R, D> {
             path,
             region,
             pending: Mutex::new(FxHashMap::default()),
+            sealed: Mutex::new(FxHashMap::default()),
             save_lock: tokio::sync::Mutex::new(()),
             state: OnceCell::new(),
             hashes: (0..CHUNK_COUNT).map(|_| AtomicU64::new(0)).collect(),
@@ -92,13 +98,36 @@ impl<R: RegionFile, D> RegionEntry<R, D> {
         self.state.get()
     }
 
-    fn has_pending_writes(&self, include_unsynced: bool) -> bool {
-        let pending = !self
+    /// The two queues, always locked in this order. `pending` is newer than `sealed`.
+    fn queues(&self) -> (Queue<'_, D>, Queue<'_, D>) {
+        let pending = self
             .pending
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty();
-        pending
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sealed = self
+            .sealed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (pending, sealed)
+    }
+
+    fn queued(&self, index: usize) -> Option<Arc<D>> {
+        let (pending, sealed) = self.queues();
+        pending.get(&index).or_else(|| sealed.get(&index)).cloned()
+    }
+
+    /// Moves everything queued into the set the save point writes.
+    fn seal(&self) {
+        let (mut pending, mut sealed) = self.queues();
+        sealed.extend(pending.drain());
+    }
+
+    fn has_pending_writes(&self, include_unsynced: bool) -> bool {
+        let queued = {
+            let (pending, sealed) = self.queues();
+            !pending.is_empty() || !sealed.is_empty()
+        };
+        queued
             || self.state().is_some_and(|state| {
                 let state = state
                     .read()
@@ -135,20 +164,13 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
         &self,
         chunks: &mut Vec<Vector2<i32>>,
     ) -> Vec<LoadedData<Arc<D>, ChunkReadingError>> {
-        let pending_chunks = {
-            let pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut pending_chunks = Vec::new();
-            chunks.retain(|pos| {
-                pending.get(&region_chunk_index(*pos)).is_none_or(|chunk| {
-                    pending_chunks.push((*pos, chunk.clone()));
-                    false
-                })
-            });
-            pending_chunks
-        };
+        let mut pending_chunks = Vec::new();
+        chunks.retain(|pos| {
+            self.queued(region_chunk_index(*pos)).is_none_or(|chunk| {
+                pending_chunks.push((*pos, chunk));
+                false
+            })
+        });
         if pending_chunks.is_empty() {
             return Vec::new();
         }
@@ -184,10 +206,17 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
         })
     }
 
+    /// Writes everything queued, sealed or not.
     async fn save_pending(self: &Arc<Self>, config: R::Config) -> Result<(), ChunkWritingError> {
         let _save = self.save_lock.lock().await;
-        if self
-            .pending
+        {
+            let (mut pending, mut sealed) = self.queues();
+            for (index, chunk) in sealed.drain() {
+                pending.entry(index).or_insert(chunk);
+            }
+        }
+        let queue = &self.pending;
+        if queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty()
@@ -199,8 +228,7 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
             err => ChunkWritingError::IoError(std::io::Error::other(err.to_string())),
         })?;
         let chunks = std::mem::take(
-            &mut *self
-                .pending
+            &mut *queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
@@ -270,8 +298,7 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
             )))
         });
         if result.is_err() {
-            let mut pending = self
-                .pending
+            let mut pending = queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (index, chunk) in retry {
@@ -294,6 +321,8 @@ pub struct ChunkFileManager<R: RegionFile, D> {
     regions: Mutex<RegionCache<R, D>>,
     config: R::Config,
     created: Instant,
+    /// Saves only queue; the files change at save points alone.
+    hold: AtomicBool,
 }
 
 type RegionCache<R, D> = FxHashMap<Vector2<i32>, Arc<RegionEntry<R, D>>>;
@@ -304,6 +333,7 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> ChunkFileManager<R, D> {
             regions: Mutex::new(FxHashMap::default()),
             config,
             created: Instant::now(),
+            hold: AtomicBool::new(false),
         }
     }
 
@@ -375,6 +405,164 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> ChunkFileManager<R, D> {
         }
     }
 
+    fn held(&self) -> bool {
+        self.hold.load(Ordering::Acquire)
+    }
+
+    fn set_hold(&self, hold: bool) {
+        self.hold.store(hold, Ordering::Release);
+    }
+
+    /// Whether a save of this chunk is waiting in memory.
+    fn is_queued(&self, pos: Vector2<i32>) -> bool {
+        let entry = self
+            .regions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&region_of(pos))
+            .cloned();
+        entry.is_some_and(|entry| entry.queued(region_chunk_index(pos)).is_some())
+    }
+
+    /// Adds the copies and seals everything queued as the next save point, without
+    /// touching the disk. Returns how many chunks that point will write.
+    fn stage(&self, folder: &LevelFolder, chunks: Vec<(Vector2<i32>, Arc<D>)>) -> usize
+    where
+        D: PathFromLevelFolder,
+    {
+        for (pos, chunk) in chunks {
+            let region = region_of(pos);
+            let entry = self.entry(region, D::file_path(folder, &R::file_name(region)));
+            entry
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(region_chunk_index(pos), chunk);
+        }
+        self.entries()
+            .iter()
+            .map(|entry| {
+                entry.seal();
+                entry.queues().1.len()
+            })
+            .sum()
+    }
+
+    /// The NBT of every sealed chunk that differs from what is on disk. The chunks stay
+    /// sealed until [`Self::apply`] has written them.
+    async fn prepare(&self) -> Result<Vec<(Vector2<i32>, Bytes)>, ChunkWritingError> {
+        let mut records = Vec::new();
+        for entry in self.entries() {
+            let _save = entry.save_lock.lock().await;
+            let sealed: Vec<_> = entry
+                .queues()
+                .1
+                .iter()
+                .map(|(index, chunk)| (*index, chunk.clone()))
+                .collect();
+            if sealed.is_empty() {
+                continue;
+            }
+            let hashes = entry.clone();
+            let changed = run_cpu(move || {
+                sealed
+                    .into_par_iter()
+                    .map(|(index, chunk)| {
+                        let nbt = R::serialize_chunk(&*chunk).map_err(|err| {
+                            ChunkWritingError::ChunkSerializingError(err.to_string())
+                        })?;
+                        let same = hashes.hashes[index].load(Ordering::Relaxed) == xxh64(&nbt, 0);
+                        let pos = Vector2::new(
+                            hashes.region.x * 32 + (index % 32) as i32,
+                            hashes.region.y * 32 + (index / 32) as i32,
+                        );
+                        Ok((!same).then_some((pos, nbt)))
+                    })
+                    .collect::<Result<Vec<_>, ChunkWritingError>>()
+            })
+            .await
+            .map_err(|err| ChunkWritingError::IoError(std::io::Error::other(err.to_string())))??;
+            records.extend(changed.into_iter().flatten());
+        }
+        Ok(records)
+    }
+
+    /// Writes and syncs `records`, then drops the sealed chunks. Applying twice is harmless.
+    async fn apply(
+        &self,
+        folder: &LevelFolder,
+        records: &[(Vector2<i32>, Bytes)],
+    ) -> Result<(), ChunkWritingError>
+    where
+        D: PathFromLevelFolder,
+    {
+        let mut regions: FxHashMap<Vector2<i32>, Vec<(usize, Bytes)>> = FxHashMap::default();
+        for (pos, nbt) in records {
+            regions
+                .entry(region_of(*pos))
+                .or_default()
+                .push((region_chunk_index(*pos), nbt.clone()));
+        }
+        let writes = regions.into_iter().map(|(region, chunks)| {
+            let entry = self.entry(region, D::file_path(folder, &R::file_name(region)));
+            let config = self.config.clone();
+            async move {
+                let _save = entry.save_lock.lock().await;
+                entry.open().await.map_err(|err| {
+                    ChunkWritingError::IoError(std::io::Error::other(err.to_string()))
+                })?;
+                let writer = entry.clone();
+                run_cpu(move || {
+                    let encoded = chunks
+                        .into_par_iter()
+                        .map(|(index, nbt)| {
+                            let hash = xxh64(&nbt, 0);
+                            R::encode_chunk(nbt, &config).map(|chunk| (index, hash, chunk))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let Some(state) = writer.state() else {
+                        return Ok(());
+                    };
+                    let mut state = state
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut hashes = Vec::with_capacity(encoded.len());
+                    for (index, hash, chunk) in encoded {
+                        state.file.stage_chunk(index, chunk);
+                        hashes.push((index, hash));
+                    }
+                    state.needs_sync = true;
+                    state.file.flush(true).map_err(ChunkWritingError::IoError)?;
+                    state.needs_sync = false;
+                    state.staged_since = None;
+                    for (index, hash) in hashes {
+                        writer.hashes[index].store(hash, Ordering::Relaxed);
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|err| ChunkWritingError::IoError(std::io::Error::other(err.to_string())))?
+            }
+        });
+        join_all(writes)
+            .await
+            .into_iter()
+            .collect::<Result<(), _>>()?;
+        // Writes that happened outside the point, explicit ones, still need their sync.
+        let entries = self.entries();
+        for entry in &entries {
+            entry.queues().1.clear();
+        }
+        run_io(move || {
+            entries
+                .iter()
+                .try_for_each(|entry| entry.flush(true, false))
+        })
+        .await
+        .map_err(|err| ChunkWritingError::IoError(std::io::Error::other(err.to_string())))?
+        .map_err(ChunkWritingError::IoError)
+    }
+
     async fn sync_regions(&self, positions: &[Vector2<i32>]) -> Result<(), ChunkWritingError> {
         let regions: rustc_hash::FxHashSet<_> = positions.iter().copied().map(region_of).collect();
         let entries: Vec<_> = self
@@ -383,6 +571,7 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> ChunkFileManager<R, D> {
             .filter(|entry| regions.contains(&entry.region))
             .collect();
         for entry in &entries {
+            // An explicit durable save writes even while saves are held.
             entry.save_pending(self.config.clone()).await?;
         }
         run_io(move || {
@@ -551,6 +740,16 @@ where
             }
         }
 
+        if self.held() {
+            // Queued counts as saved. The save point copies every queued chunk still loaded,
+            // so a change that races with this is not lost.
+            for entry in entries.values() {
+                for chunk in entry.queues().0.values() {
+                    chunk.mark_dirty(false);
+                }
+            }
+            return Ok(());
+        }
         let results = join_all(
             entries
                 .values()
@@ -561,12 +760,20 @@ where
     }
 
     async fn flush_due(&self) {
+        if self.held() {
+            // Only closes regions with nothing to write.
+            self.close_flushed(self.eviction_candidates());
+            return;
+        }
         self.flush_entries(self.entries(), false).await;
         let flushed = self.flush_entries(self.eviction_candidates(), true).await;
         self.close_flushed(flushed);
     }
 
     async fn flush_all(&self) {
+        if self.held() {
+            return;
+        }
         let flushed = self.flush_entries(self.entries(), true).await;
         self.close_flushed(flushed);
     }
@@ -584,12 +791,7 @@ where
             .cloned();
 
         let entry = if let Some(entry) = cached {
-            if entry
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_key(&index)
-            {
+            if entry.queued(index).is_some() {
                 return true;
             }
             if entry.state().is_none() && !path.exists() {
@@ -698,7 +900,59 @@ pub enum LevelFileIO<D> {
     Pump(ChunkFileManager<PumpFile, D>),
 }
 
-impl<D: SingleChunkDataSerializer> LevelFileIO<D> {
+impl<D: SingleChunkDataSerializer + PathFromLevelFolder> LevelFileIO<D> {
+    pub(crate) fn set_hold(&self, hold: bool) {
+        match self {
+            Self::Linear(io) => io.set_hold(hold),
+            Self::Anvil(io) => io.set_hold(hold),
+            Self::Pump(io) => io.set_hold(hold),
+        }
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        match self {
+            Self::Linear(io) => io.held(),
+            Self::Anvil(io) => io.held(),
+            Self::Pump(io) => io.held(),
+        }
+    }
+
+    pub(crate) fn is_queued(&self, pos: Vector2<i32>) -> bool {
+        match self {
+            Self::Linear(io) => io.is_queued(pos),
+            Self::Anvil(io) => io.is_queued(pos),
+            Self::Pump(io) => io.is_queued(pos),
+        }
+    }
+
+    pub(crate) fn stage(&self, folder: &LevelFolder, chunks: Vec<(Vector2<i32>, Arc<D>)>) -> usize {
+        match self {
+            Self::Linear(io) => io.stage(folder, chunks),
+            Self::Anvil(io) => io.stage(folder, chunks),
+            Self::Pump(io) => io.stage(folder, chunks),
+        }
+    }
+
+    pub(crate) async fn prepare(&self) -> Result<Vec<(Vector2<i32>, Bytes)>, ChunkWritingError> {
+        match self {
+            Self::Linear(io) => io.prepare().await,
+            Self::Anvil(io) => io.prepare().await,
+            Self::Pump(io) => io.prepare().await,
+        }
+    }
+
+    pub(crate) async fn apply(
+        &self,
+        folder: &LevelFolder,
+        records: &[(Vector2<i32>, Bytes)],
+    ) -> Result<(), ChunkWritingError> {
+        match self {
+            Self::Linear(io) => io.apply(folder, records).await,
+            Self::Anvil(io) => io.apply(folder, records).await,
+            Self::Pump(io) => io.apply(folder, records).await,
+        }
+    }
+
     pub(crate) async fn sync_regions(
         &self,
         positions: &[Vector2<i32>],
@@ -799,6 +1053,7 @@ mod tests {
             z: 0,
             data: Mutex::new(Vec::new()),
             live: AtomicBool::new(false),
+            taken: false.into(),
             dirty: AtomicBool::new(true),
             read_failed: AtomicBool::new(false),
         }
@@ -1064,6 +1319,7 @@ mod tests {
             z: pos.y,
             data: Mutex::new(Vec::new()),
             live: AtomicBool::new(false),
+            taken: false.into(),
             dirty: AtomicBool::new(true),
             read_failed: AtomicBool::new(false),
         });

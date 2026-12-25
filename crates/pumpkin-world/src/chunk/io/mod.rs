@@ -8,6 +8,7 @@ use crate::level::LevelFolder;
 
 pub mod converter;
 pub mod file_manager;
+pub mod journal;
 mod pool;
 
 pub(crate) use pool::{init_io_pool, run_cpu, run_io};
