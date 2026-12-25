@@ -220,6 +220,58 @@ fn assert_break_can_be_cancelled(
     Ok(())
 }
 
+/// Lava falling on water asks before the stone replaces it.
+pub(super) async fn test_lava_onto_water_can_be_cancelled(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(3, 5, 3).await?;
+    test.build_floor(3, 3, &Block::STONE).await?;
+    let water = BlockPos::new(1, 1, 1);
+    for side in [
+        BlockPos::new(0, 1, 1),
+        BlockPos::new(2, 1, 1),
+        BlockPos::new(1, 1, 0),
+        BlockPos::new(1, 1, 2),
+    ] {
+        test.set_block_default(&side, &Block::STONE).await?;
+    }
+    test.set_block_default(&water, &Block::WATER).await?;
+
+    let world = server_world(&test)?;
+    let Some(server) = world.server.upgrade() else {
+        return Ok(());
+    };
+    let hooks = Arc::new(FlowInto {
+        target: test.absolute_pos(&water),
+        sources: Mutex::new(Vec::new()),
+    });
+    let server: &'static Arc<Server> = Box::leak(Box::new(server));
+    let handlers = TestEventHandlers::new(&server.plugin_manager, -2);
+    handlers.register::<BlockFromToEvent>(hooks.clone());
+
+    let lava = BlockPos::new(1, 2, 1);
+    test.set_block_default(&lava, &Block::LAVA).await?;
+    let above = test.absolute_pos(&lava);
+
+    test.succeed_on_tick_when(70, move |test| {
+        let _registered = &handlers;
+        let sources = hooks
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        async move {
+            test.assert_true(
+                sources.contains(&above),
+                format!("No flow event from the lava above: {sources:?}"),
+            )?;
+            test.assert_block_present(&BlockPos::new(1, 1, 1), &Block::WATER)
+                .await
+        }
+    })?;
+    Ok(())
+}
+
 struct ByPlayer {
     frame_id: i32,
     remover_id: AtomicUsize,

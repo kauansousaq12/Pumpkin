@@ -396,6 +396,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:lantern_on_fence_gate_breaks_when_gate_opens" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/lantern_on_fence_gate_breaks_when_gate_opens.json"
         )),
+        "pumpkin:lava_onto_water_can_be_cancelled" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/lava_onto_water_can_be_cancelled.json"
+        )),
         "pumpkin:lava_source_turned_to_obsidian_by_water" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/lava_source_turned_to_obsidian_by_water.json"
         )),
@@ -1181,6 +1184,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:item_entities_merge",
         "pumpkin:item_entities_stack_up_to_combined_count",
         "pumpkin:lantern_on_fence_gate_breaks_when_gate_opens",
+        "pumpkin:lava_onto_water_can_be_cancelled",
         "pumpkin:lava_source_turned_to_obsidian_by_water",
         "pumpkin:leashed_bucket_pickup_cancelled_unleash",
         "pumpkin:leashed_bucket_pickup_respects_unleash",

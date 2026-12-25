@@ -128,6 +128,7 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:wolf_armor", wolf::test_wolf_armor);
         register_test_function("pumpkin:fluid_flow_reports_its_source", claims_events::test_fluid_flow_reports_its_source);
         register_test_function("pumpkin:hanging_break_can_be_cancelled", claims_events::test_hanging_break_can_be_cancelled);
+        register_test_function("pumpkin:lava_onto_water_can_be_cancelled", claims_events::test_lava_onto_water_can_be_cancelled);
         register_test_function("pumpkin:painting_break_can_be_cancelled", claims_events::test_painting_break_can_be_cancelled);
         register_test_function("pumpkin:hanging_break_names_the_player", claims_events::test_hanging_break_names_the_player);
         register_test_function("pumpkin:arrow_leaves_protected_frame_item", claims_events::test_arrow_leaves_protected_frame_item);
