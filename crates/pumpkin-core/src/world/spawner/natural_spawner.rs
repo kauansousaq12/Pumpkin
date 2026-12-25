@@ -540,6 +540,10 @@ pub fn get_filtered_spawning_categories(
     ret
 }
 
+/// Temporary: natural births, and nanoseconds spent in the spawning loop.
+pub static BIRTHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SPAWN_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn spawn_for_chunk(
     world: &Arc<World>,
     chunk_pos: Vector2<i32>,
@@ -921,6 +925,7 @@ pub fn spawn_category_for_position(
                             .is_some_and(|mob| mob.is_max_group_size_reached(group_size));
                         entity.init_data_tracker();
                         world.spawn_entity_non_save(entity);
+                        BIRTHS.fetch_add(1, Relaxed);
                         if cluster_size >= entity_type.limit_per_chunk {
                             return;
                         }

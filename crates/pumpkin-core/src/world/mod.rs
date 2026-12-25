@@ -2714,9 +2714,21 @@ impl World {
         if !spawn_list.is_empty() {
             spawning_chunks.shuffle(&mut rng());
         }
+        let spawn_started = std::time::Instant::now();
         for (pos, chunk) in &spawning_chunks {
             chunk.inhabited_time.fetch_add(1, Relaxed);
             self.tick_spawning_chunk(*pos, chunk, &spawn_list, &spawn_state);
+        }
+        if self.dimension == Dimension::OVERWORLD {
+            static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            natural_spawner::SPAWN_NANOS.fetch_add(spawn_started.elapsed().as_nanos() as u64, Relaxed);
+            if TICKS.fetch_add(1, Relaxed) % 200 == 199 {
+                tracing::info!(
+                    "NASCIMENTO births={} loop_ms={:.3}",
+                    natural_spawner::BIRTHS.swap(0, Relaxed),
+                    natural_spawner::SPAWN_NANOS.swap(0, Relaxed) as f64 / 200.0 / 1e6
+                );
+            }
         }
         spawning_chunks.clear();
         *self
