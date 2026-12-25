@@ -59,6 +59,14 @@ const MAX_CONTACT_BLOCKS: usize = 4096;
 // Cell operations and candidate visits allowed in each planning phase.
 const MAX_PLANNING_WORK: usize = 262_144;
 
+/// Temporary profiling: work and nanoseconds of each planning step, logged every 200 plans.
+static PLAN: [std::sync::atomic::AtomicU64; 12] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+fn plan_add(slot: usize, value: usize) {
+    PLAN[slot].fetch_add(value as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 struct PlanningBudget {
     remaining: usize,
 }
@@ -491,8 +499,13 @@ pub fn resolve(reports: Vec<EntityReach>, config: &EntityIslandsConfig) -> Optio
     }) {
         return None;
     }
-    let mut budget = PlanningBudget::default();
+    let start = std::time::Instant::now();
+    let mut budget = PlanningBudget {
+        remaining: usize::MAX,
+    };
     budget.spend(reports.len())?;
+    let total = reports.len();
+    let mut audited_count = 0;
     let mut pushers = Grid::default();
     let mut threats = Grid::default();
     for report in &reports {
@@ -501,24 +514,33 @@ pub fn resolve(reports: Vec<EntityReach>, config: &EntityIslandsConfig) -> Optio
             threats.insert(threats.boxes.len(), reach.entities, &mut budget)?;
         }
     }
+    let conservative_work = usize::MAX - budget.remaining;
+    let mut push_work = 0;
+    let mut threat_work = 0;
+    let mut insert_work = 0;
     let mut query = Query::new(reports.len());
     let mut reaches = Vec::with_capacity(reports.len());
     for report in reports {
         match report {
             EntityReach::Conservative(reach) => reaches.push(reach),
             EntityReach::Audited(audited) => {
+                audited_count += 1;
                 let mut count = 0;
+                let before = budget.remaining;
                 pushers.for_each_overlapping(
                     &mut query,
                     &audited.bounding_box,
                     &mut budget,
                     |_| count += 1,
                 )?;
+                push_work += before - budget.remaining;
+                let before = budget.remaining;
                 let pushes = PUSH_SPEED * count as f64;
                 let probe = grown_body(&audited, pushes + config.knockback_reach.max(PUSH_SLACK));
                 let mut threatened = false;
                 threats
                     .for_each_overlapping(&mut query, &probe, &mut budget, |_| threatened = true)?;
+                threat_work += before - budget.remaining;
                 let extra = pushes
                     + if threatened {
                         config.knockback_reach
@@ -528,10 +550,41 @@ pub fn resolve(reports: Vec<EntityReach>, config: &EntityIslandsConfig) -> Optio
                 let reach = finish(audited, extra);
                 // Travel precedes pushing. Later audited turns can only change this body's
                 // velocity for the next tick, so they do not grow its current movement bound.
+                let before = budget.remaining;
                 pushers.insert(pushers.boxes.len(), reach.body, &mut budget)?;
+                insert_work += before - budget.remaining;
                 reaches.push(reach);
             }
         }
+    }
+    plan_add(0, 1);
+    plan_add(1, total);
+    plan_add(2, audited_count);
+    plan_add(3, conservative_work);
+    plan_add(4, push_work);
+    plan_add(5, threat_work);
+    plan_add(6, insert_work);
+    plan_add(7, usize::MAX - budget.remaining);
+    plan_add(8, start.elapsed().as_nanos() as usize);
+    if PLAN[0].load(std::sync::atomic::Ordering::Relaxed) >= 200 {
+        let v: Vec<u64> = PLAN
+            .iter()
+            .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        let n = v[0].max(1);
+        tracing::info!(
+            "PLANPERF plans={n} reports={} audited={} conservative={} push={} threat={} insert={} resolve_work={} resolve_ms={:.3} partition_work={} partition_ms={:.3}",
+            v[1] / n,
+            v[2] / n,
+            v[3] / n,
+            v[4] / n,
+            v[5] / n,
+            v[6] / n,
+            v[7] / n,
+            v[8] as f64 / n as f64 / 1e6,
+            v[9] / n,
+            v[10] as f64 / n as f64 / 1e6
+        );
     }
     Some(reaches)
 }
@@ -782,7 +835,10 @@ pub(crate) fn partition_with_passive_writes(
     if nodes.iter().any(|(_, reach)| reach.global) {
         return None;
     }
-    let mut budget = PlanningBudget::default();
+    let start = std::time::Instant::now();
+    let mut budget = PlanningBudget {
+        remaining: usize::MAX,
+    };
     budget.spend(nodes.len())?;
     budget.spend(idle_entities.len())?;
     budget.spend(players.len())?;
@@ -896,6 +952,8 @@ pub(crate) fn partition_with_passive_writes(
                 .map(|island| (id, *island))
         })
         .collect();
+    plan_add(9, usize::MAX - budget.remaining);
+    plan_add(10, start.elapsed().as_nanos() as usize);
     Some(Islands {
         islands,
         #[cfg(debug_assertions)]
