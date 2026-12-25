@@ -13,6 +13,13 @@ use crate::{block::entities::shulker_box::ShulkerBoxBlockEntity, entity::ai::tes
 /// Hoppers go through `is_valid_slot_for`, covered next to the hopper.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shulker_box_menu_refuses_shulker_boxes() -> Result<(), Box<dyn std::error::Error>> {
+    fn cursor(menu: &impl ScreenHandler) -> std::sync::MutexGuard<'_, ItemStack> {
+        menu.get_behaviour()
+            .cursor_stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     let folder = tempfile::tempdir()?;
     let server = test_support::server(&folder).await?;
     let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
@@ -25,12 +32,6 @@ async fn a_shulker_box_menu_refuses_shulker_boxes() -> Result<(), Box<dyn std::e
     let empty = |menu_inventory: &Arc<dyn Inventory>| {
         (0..27).all(|slot| menu_inventory.get_stack(slot).is_empty())
     };
-    fn cursor(menu: &impl ScreenHandler) -> std::sync::MutexGuard<'_, ItemStack> {
-        menu.get_behaviour()
-            .cursor_stack
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 
     // Left and right click with it on the cursor.
     for button in [0, 1] {
