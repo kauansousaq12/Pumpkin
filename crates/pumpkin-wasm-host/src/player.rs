@@ -4318,26 +4318,22 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
             }
 
             if let pumpkin_core::net::ClientPlatform::Java(client) = player.client.as_ref() {
-                match client.connection_state.load() {
-                    pumpkin_protocol::ConnectionState::Config => {
-                        client.try_send_packet(
-                            &pumpkin_protocol::java::client::config::CConfigShowDialog::new(
-                                pumpkin_protocol::IdOr::Value(DialogNBT::from_dialog(
-                                    &protocol_dialog,
-                                )),
-                            ),
-                        );
+                let dialog =
+                    pumpkin_protocol::IdOr::Value(DialogNBT::from_dialog(&protocol_dialog));
+                let packet = match client.connection_state.load() {
+                    pumpkin_protocol::ConnectionState::Config => client.serialize_packet(
+                        &pumpkin_protocol::java::client::config::CConfigShowDialog::new(dialog),
+                    ),
+                    pumpkin_protocol::ConnectionState::Play => client.serialize_packet(
+                        &pumpkin_protocol::java::client::play::CPlayShowDialog::new(dialog),
+                    ),
+                    _ => return Ok(()),
+                };
+                match packet {
+                    Ok(data) => {
+                        client.try_enqueue_packet_data(data);
                     }
-                    pumpkin_protocol::ConnectionState::Play => {
-                        client.try_send_packet(
-                            &pumpkin_protocol::java::client::play::CPlayShowDialog::new(
-                                pumpkin_protocol::IdOr::Value(DialogNBT::from_dialog(
-                                    &protocol_dialog,
-                                )),
-                            ),
-                        );
-                    }
-                    _ => {}
+                    Err(error) => tracing::warn!("Failed to show a plugin dialog: {error}"),
                 }
             }
 

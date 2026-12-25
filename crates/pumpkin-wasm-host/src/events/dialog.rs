@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_protocol::java::client::dialog::{
     ActionButton as ProtocolActionButton, Dialog as ProtocolDialog, DialogAction,
     DialogBody as ProtocolDialogBody, DialogInput as ProtocolDialogInput, DialogLink,
@@ -41,7 +42,13 @@ pub(crate) fn protocol_dialog_from_wasm(
             DialogBody::PlainMessage(c) => ProtocolDialogBody::PlainMessage {
                 contents: text_component_from_resource(state, c),
             },
-            DialogBody::Item(_i) => ProtocolDialogBody::Item { item: 0 },
+            DialogBody::Item(item) => ProtocolDialogBody::Item {
+                item: state
+                    .get(item)
+                    .expect("invalid item-stack resource handle")
+                    .try_lock()
+                    .map_or_else(|_| ItemStack::EMPTY.clone(), |item| item.clone()),
+            },
         })
         .collect();
 
@@ -184,11 +191,9 @@ pub(crate) fn protocol_dialog_to_wasm(
                     .expect("failed to add text component");
                 DialogBody::PlainMessage(comp)
             }
-            ProtocolDialogBody::Item { item: _ } => {
+            ProtocolDialogBody::Item { item } => {
                 let item_res = state
-                    .add(Arc::new(Mutex::new(
-                        pumpkin_data::item_stack::ItemStack::new(0, &pumpkin_data::item::Item::AIR),
-                    )))
+                    .add(Arc::new(Mutex::new(item.clone())))
                     .expect("failed to add item stack resource");
                 DialogBody::Item(item_res)
             }
