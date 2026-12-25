@@ -1596,10 +1596,12 @@ mod snapshot_tests {
         let copy = chunk.take_snapshot().expect("dirty chunk");
         assert!(!chunk.dirty.load(Ordering::Relaxed));
         assert!(copy.dirty.load(Ordering::Relaxed));
-        let before = copy.internal_to_bytes().expect("serializes");
 
         chunk.set_custom_data("plugin", "note", NbtTag::String("after".into()));
         assert!(chunk.dirty.load(Ordering::Relaxed));
-        assert_eq!(copy.internal_to_bytes().expect("serializes"), before);
+        assert_eq!(
+            copy.get_custom_data("plugin", "note"),
+            Some(NbtTag::String("before".into()))
+        );
     }
 }

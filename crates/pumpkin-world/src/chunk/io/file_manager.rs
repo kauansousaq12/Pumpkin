@@ -656,6 +656,13 @@ where
         }
 
         if self.held() {
+            // Queued counts as saved. The save point copies every queued chunk still loaded,
+            // so a change that races with this is not lost.
+            for entry in entries.values() {
+                for chunk in entry.queues().0.values() {
+                    chunk.mark_dirty(false);
+                }
+            }
             return Ok(());
         }
         let results = join_all(

@@ -100,8 +100,6 @@ pub struct Level {
     pub(crate) io_lock: crate::chunk_system::IOLock,
     /// A chunk or entity chunk write failed; fails the next save point.
     pub(crate) write_failed: AtomicBool,
-    /// Saves wait in memory for the save point, see [`Self::hold_writes`].
-    holding: AtomicBool,
     pub(crate) loaded_chunk_changes: Arc<SegQueue<LoadedChunkChange>>,
     /// Chunks the scheduler can't finish loading for now. It refreshes them every second.
     pub(crate) stalled_chunks: Arc<ArcSwap<FxHashSet<Vector2<i32>>>>,
@@ -463,7 +461,6 @@ impl Level {
             loaded_chunks: Arc::default(),
             io_lock: Arc::default(),
             write_failed: AtomicBool::new(false),
-            holding: AtomicBool::new(false),
             loaded_chunk_changes: Arc::new(SegQueue::new()),
             stalled_chunks: Arc::default(),
             finishing_veins: Mutex::default(),
@@ -776,8 +773,7 @@ impl Level {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if loading.ticket.contains_key(&pos)
                     || saved_chunk.live.load(Ordering::Acquire)
-                    // Held saves stay dirty: the queue already has this very chunk.
-                    || (saved_chunk.is_dirty() && !level.holding.load(Ordering::Acquire))
+                    || saved_chunk.is_dirty()
                 {
                     continue;
                 }
@@ -1429,7 +1425,6 @@ impl Level {
     pub fn hold_writes(&self) {
         self.chunk_saver.set_hold(true);
         self.entity_saver.set_hold(true);
-        self.holding.store(true, Ordering::Release);
     }
 
     /// First half of a save point: copies every dirty chunk and seals the copies together
