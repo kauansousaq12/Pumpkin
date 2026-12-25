@@ -1131,6 +1131,7 @@ impl Server {
     pub async fn save_all(&self) -> Result<(), String> {
         self.management_hub.broadcast_server_saving();
 
+        self.save_points.request();
         let mut result = Ok(());
         if let Err(err) = self.save_all_world_info() {
             error!("Failed to save world info: {err}");
@@ -1165,7 +1166,8 @@ impl Server {
         }
 
         for world in self.worlds.load().iter() {
-            if let Err(err) = world.save().await {
+            // Chunks written here would run ahead of the last save point.
+            if let Err(err) = world.save_state(false).await {
                 error!("{err}");
                 result = result.and(Err(err));
             }

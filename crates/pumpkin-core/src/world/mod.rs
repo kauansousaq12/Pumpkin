@@ -7047,6 +7047,11 @@ impl World {
     }
 
     pub async fn save(&self) -> Result<(), String> {
+        self.save_state(true).await
+    }
+
+    /// `write_chunks` is false when a save point takes care of the chunks.
+    pub(crate) async fn save_state(&self, write_chunks: bool) -> Result<(), String> {
         self.save_forced_chunks().await;
         let result = self.save_dimension_data(true).await;
 
@@ -7088,9 +7093,10 @@ impl World {
             }
         };
 
-        // Chunks only reach the disk through a save point, so it never runs ahead of one.
-        if let Some(server) = self.server.upgrade() {
-            server.save_points.request();
+        if write_chunks {
+            self.level
+                .should_save
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.level.level_channel.notify();
 
