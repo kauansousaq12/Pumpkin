@@ -38,6 +38,8 @@ pub struct SavePoints {
     folder: PathBuf,
     state: Mutex<State>,
     written_changed: Notify,
+    /// Held for writing while a point copies the world.
+    world_gate: tokio::sync::RwLock<()>,
     /// Cancelled by the ticker when it exits.
     pub(crate) ticker_stopped: CancellationToken,
 }
@@ -90,6 +92,7 @@ impl SavePoints {
                 last_start: None,
             }),
             written_changed: Notify::new(),
+            world_gate: tokio::sync::RwLock::new(()),
             ticker_stopped: CancellationToken::new(),
         }
     }
@@ -98,6 +101,12 @@ impl SavePoints {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits for a copy in progress. Work that changes the world outside the tick holds this
+    /// while it runs, so it cannot fall in the middle of a point.
+    pub async fn between_points(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.world_gate.read().await
     }
 
     /// Asks for a point and returns its number.
@@ -156,6 +165,7 @@ impl SavePoints {
             state.next += 1;
             state.next - 1
         };
+        let _stopped = server.save_points.world_gate.write().await;
         // Tells a failed point from a later one that reuses its number after a restart.
         let nonce = rand::random();
         server

@@ -227,6 +227,9 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
     let server_clone = server.clone();
 
     server.spawn_task(async move {
+        // Not held while the task runs: a slow task must not hold back the tick. What it does
+        // after its first await is not covered by the save point.
+        drop(server_clone.save_points.between_points().await);
         let plugin_instance = plugin.plugin_instance.clone();
         if let Err(error) = plugin
             .store
