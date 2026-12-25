@@ -194,6 +194,9 @@ pub struct ChunkEntityData {
     /// Chunk Z
     pub z: i32,
     pub data: std::sync::Mutex<Vec<NbtCompound>>,
+    /// Activation moved the records into the world, so the stored copy no longer matches
+    /// `data` even when both the chunk and the world hold nothing now.
+    pub taken: AtomicBool,
     /// Whether the live entity list is authoritative. Activation consumes `data`, and
     /// unloading restores the saved records and clears this flag.
     pub live: AtomicBool,
@@ -312,6 +315,7 @@ impl ChunkEntityData {
             z: self.z,
             data: std::sync::Mutex::new(lock(&self.data).clone()),
             live: AtomicBool::new(self.live.load(Ordering::Acquire)),
+            taken: false.into(),
             dirty: AtomicBool::new(true),
             read_failed: AtomicBool::new(false),
         })

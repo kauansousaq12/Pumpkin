@@ -603,6 +603,7 @@ mod tests {
         entity::ai::test_support,
         plugin::{BoxFuture, EventPriority, EventRwHandler},
     };
+    use pumpkin_nbt::compound::NbtCompound;
     use pumpkin_nbt::tag::NbtTag;
     use pumpkin_util::math::vector2::Vector2;
     use pumpkin_world::chunk::ChunkData;
@@ -649,6 +650,22 @@ mod tests {
         assert_eq!(loaded, left);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_entity_chunks_whose_records_changed_are_written() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = test_support::server(&folder).await.unwrap();
+        let world = server.worlds.load()[0].clone();
+        let chunk = world.level.get_entity_chunk(CHUNK).await;
+        chunk.live.store(true, Ordering::Release);
+        assert_eq!(world.copy_for_save_point().await.unwrap().1, 0);
+
+        // The record of an entity that has left: the emptied chunk must be written.
+        chunk.data.lock().unwrap().push(NbtCompound::new());
+        assert_eq!(world.copy_for_save_point().await.unwrap().1, 1);
+        assert!(chunk.data.lock().unwrap().is_empty());
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn a_damaged_journal_is_kept_aside_and_another_format_stops_the_start() {
         let folder = tempfile::tempdir().unwrap();
@@ -680,6 +697,56 @@ mod tests {
         assert!(refused.contains("linear"), "{refused}");
         assert!(path.exists());
         assert_eq!(read_marker(folder.path()), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_entity_that_changes_chunk_is_in_one_place_after_a_crash() {
+        use crate::entity::r#type::from_type;
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_util::math::vector3::Vector3;
+
+        const NEXT: Vector2<i32> = Vector2::new(1, 0);
+        const VAR: &str = "PUMPKIN_SAVE_POINT_WALKER";
+        if let Ok(path) = std::env::var(VAR) {
+            let server = test_support::server_at(Path::new(&path)).await.unwrap();
+            let world = server.worlds.load()[0].clone();
+            for pos in [CHUNK, NEXT] {
+                let chunk = world.level.get_entity_chunk(pos).await;
+                world.activate_entity_chunk(&chunk);
+            }
+            let start = Vector3::new(8.5, 64.0, 8.5);
+            let cow = from_type(&EntityType::COW, start, &world, uuid::Uuid::new_v4());
+            assert!(world.spawn_entity(cow.clone()));
+            let point = SavePoints::copy(&server).await;
+            SavePoints::write(&server, point).await;
+            // Both chunks change and go in the same point.
+            cow.get_entity().set_pos(Vector3::new(24.5, 64.0, 8.5));
+            let point = SavePoints::copy(&server).await;
+            SavePoints::write(&server, point).await;
+            std::process::abort();
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "server::save_point::tests::an_entity_that_changes_chunk_is_in_one_place_after_a_crash",
+                "--exact",
+            ])
+            .env(VAR, folder.path())
+            .status()
+            .unwrap();
+        assert!(!status.success(), "the child must die");
+        assert_ne!(status.code(), Some(101), "the child failed a check");
+
+        let server = test_support::server(&folder).await.unwrap();
+        assert_eq!(server.save_points.last().0, 2);
+        let world = server.worlds.load()[0].clone();
+        let mut records = Vec::new();
+        for pos in [CHUNK, NEXT] {
+            let chunk = world.level.get_entity_chunk(pos).await;
+            records.push(chunk.data.lock().unwrap().len());
+        }
+        assert_eq!(records, [0, 1]);
+        server.shutdown().await;
     }
 
     /// Saves "one", then dies before, during or after the point that carries "two".

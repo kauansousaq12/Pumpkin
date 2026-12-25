@@ -2315,6 +2315,7 @@ impl ChunkEntityData {
             z: position.y,
             data: std::sync::Mutex::new(entities),
             live: AtomicBool::new(false),
+            taken: false.into(),
             dirty: AtomicBool::new(upgraded),
             read_failed: AtomicBool::new(false),
         })
@@ -3469,6 +3470,7 @@ mod tests {
             z: 0,
             data: vec![entity].into(),
             live: false.into(),
+            taken: false.into(),
             dirty: true.into(),
             read_failed: false.into(),
         };

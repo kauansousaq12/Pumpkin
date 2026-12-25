@@ -4,7 +4,7 @@ use super::{ChunkPos, IOLock};
 use crate::ProtoChunk;
 use crate::chunk::format::LightContainer;
 use crate::chunk::io::LoadedData::Loaded;
-use crate::chunk::io::{Dirtiable, FileIO, LoadedData, run_cpu};
+use crate::chunk::io::{FileIO, LoadedData, run_cpu};
 use crate::chunk::{ChunkParsingError, ChunkReadingError};
 use crate::level::Level;
 use pumpkin_config::lighting::LightingEngineConfig;
@@ -95,7 +95,8 @@ fn refresh_heightmaps(chunk: &crate::chunk::ChunkData) {
     }
     *stored = rebuilt;
     drop(stored);
-    chunk.mark_dirty(true);
+    // Not marked dirty: this runs on every load, and converted maps come with no heightmaps,
+    // so marking would rewrite every chunk that is merely loaded. A real change saves them.
     // The persisted cut height was derived from the stale surface.
     crate::lighting::SkyLightHeightMigration::discard_persisted(chunk);
 }
@@ -418,6 +419,7 @@ pub fn run_generation(
 mod tests {
     use super::*;
     use crate::chunk::ChunkData;
+    use crate::chunk::io::Dirtiable;
 
     /// The shape the light pass leaves : open sky as one value per section,
     /// a real array only where the surface crosses.
@@ -603,5 +605,20 @@ mod tests {
             light.block_light = (0..count).map(|_| LightContainer::Empty(0)).collect();
         };
         assert!(needs_relighting(&chunk, LightingEngineConfig::Default));
+    }
+
+    #[test]
+    fn rebuilding_heightmaps_on_load_does_not_dirty_the_chunk() {
+        let chunk = lit_chunk(true);
+        chunk.set_block_absolute_y(0, 64, 0, pumpkin_data::Block::STONE.default_state.id);
+        *chunk.heightmap.lock().unwrap() = crate::chunk::ChunkHeightmaps::default();
+        chunk.mark_dirty(false);
+
+        refresh_heightmaps(&chunk);
+
+        let rebuilt = chunk.calculate_heightmap();
+        let stored = chunk.heightmap.lock().unwrap();
+        assert!(stored.same_columns(&rebuilt, chunk.section.min_y));
+        assert!(!chunk.is_dirty());
     }
 }
