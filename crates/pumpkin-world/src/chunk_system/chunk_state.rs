@@ -288,6 +288,43 @@ impl Chunk {
         heightmaps
     }
 
+    fn build_structure_spawn_bounds(
+        proto_chunk: &ProtoChunk,
+    ) -> arc_swap::ArcSwapOption<crate::chunk::StructureSpawnBounds> {
+        if proto_chunk.stage >= StagedChunkEnum::StructureReferences {
+            let bounds = crate::chunk::ChunkStructureBounds::from_collectors(
+                proto_chunk.x,
+                proto_chunk.z,
+                proto_chunk
+                    .structure_starts
+                    .iter()
+                    .map(|(k, inst)| {
+                        let col = match inst {
+                            crate::generation::structure::structures::StructureInstance::Start(
+                                pos,
+                            ) => pos.collector.as_ref(),
+                            crate::generation::structure::structures::StructureInstance::Reference(
+                                col,
+                            ) => col.as_ref(),
+                        };
+                        (*k, col)
+                    })
+                    .chain(
+                        proto_chunk
+                            .structure_references
+                            .iter()
+                            .map(|(k, col)| (*k, col.as_ref())),
+                    ),
+            );
+            arc_swap::ArcSwapOption::from(Some(Arc::new(crate::chunk::StructureSpawnBounds {
+                source: None,
+                bounds,
+            })))
+        } else {
+            arc_swap::ArcSwapOption::empty()
+        }
+    }
+
     pub fn upgrade_to_level_chunk(
         &mut self,
         dimension: &Dimension,
@@ -331,6 +368,8 @@ impl Chunk {
 
         let pending = proto_chunk.take_pending_block_entities();
 
+        let structure_spawn_bounds = Self::build_structure_spawn_bounds(&proto_chunk);
+
         // Move the light data instead of cloning it
         // By taking ownership of proto_chunk, we can move the light data directly
         // This prevents keeping duplicate lighting data in memory
@@ -351,39 +390,6 @@ impl Chunk {
                     .insert(pumpkin_util::math::position::BlockPos::new(x, y, z), nbt);
             }
         }
-
-        let structure_spawn_bounds = if proto_chunk.stage >= StagedChunkEnum::StructureReferences {
-            let bounds = crate::chunk::ChunkStructureBounds::from_collectors(
-                proto_chunk.x,
-                proto_chunk.z,
-                proto_chunk
-                    .structure_starts
-                    .iter()
-                    .map(|(k, inst)| {
-                        let col = match inst {
-                            crate::generation::structure::structures::StructureInstance::Start(
-                                pos,
-                            ) => pos.collector.as_ref(),
-                            crate::generation::structure::structures::StructureInstance::Reference(
-                                col,
-                            ) => col.as_ref(),
-                        };
-                        (*k, col)
-                    })
-                    .chain(
-                        proto_chunk
-                            .structure_references
-                            .iter()
-                            .map(|(k, col)| (*k, col.as_ref())),
-                    ),
-            );
-            arc_swap::ArcSwapOption::from(Some(Arc::new(crate::chunk::StructureSpawnBounds {
-                source: None,
-                bounds,
-            })))
-        } else {
-            arc_swap::ArcSwapOption::empty()
-        };
 
         let chunk = ChunkData {
             light_engine: Mutex::new(light_data),
