@@ -347,6 +347,14 @@ impl CleanupEvent for wit_event::ServerTickStartEvent {
     fn cleanup_event(&self, _state: &mut PluginHostState) {}
 }
 
+impl CleanupEvent for wit_event::SavePointStartedEvent {
+    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+}
+
+impl CleanupEvent for wit_event::SavePointFinishedEvent {
+    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+}
+
 impl CleanupEvent for wit_event::ServerTickEndEvent {
     fn cleanup_event(&self, _state: &mut PluginHostState) {}
 }

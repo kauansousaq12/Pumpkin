@@ -1,3 +1,4 @@
+use crate::chunk::io::journal::{JournalChunk, WorldChunks};
 use crate::chunk_system::{ChunkListener, ChunkLoading, GenerationSchedule, LevelChannel};
 use crate::generation::generator::WorldGenerator;
 use crate::lighting::DynamicLightEngine;
@@ -28,6 +29,7 @@ use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_util::world_seed::Seed;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -97,7 +99,12 @@ pub struct Level {
     // from the loaded chunks map and sent to the underlying ChunkIO
     pub loaded_chunks: Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>>,
     pub(crate) io_lock: crate::chunk_system::IOLock,
+    /// A chunk or entity chunk write failed; fails the next save point.
+    pub(crate) write_failed: AtomicBool,
+    abandoned: AtomicBool,
     pub(crate) loaded_chunk_changes: Arc<SegQueue<LoadedChunkChange>>,
+    /// Chunks the scheduler can't finish loading for now. It refreshes them every second.
+    pub(crate) stalled_chunks: Arc<ArcSwap<FxHashSet<Vector2<i32>>>>,
     pub(crate) finishing_veins: Mutex<FxHashSet<Vector2<i32>>>,
     /// How many scheduled tick dispatches are running. Collecting a tick takes it out of its
     /// chunk, so no chunk may unload until the tick ran. Vanilla unloads only between ticks.
@@ -155,6 +162,8 @@ pub struct TickData {
     pub random_ticks: Vec<RandomTickSample>,
     pub chunks_waiting_for_entities: Vec<Vector2<i32>>,
     scheduled_chunks: Vec<Vector2<i32>>,
+    /// The scheduled chunks whose fluids can spread.
+    fluid_chunks: Vec<Vector2<i32>>,
     entity_tick_updates: FxHashSet<Vector2<i32>>,
     merge: ChunkTickMerge,
 }
@@ -165,6 +174,7 @@ impl TickData {
         self.fluid_ticks.clear();
         self.random_ticks.clear();
         self.scheduled_chunks.clear();
+        self.fluid_chunks.clear();
         self.chunks_waiting_for_entities.clear();
     }
 }
@@ -182,6 +192,64 @@ pub struct LevelFolder {
     pub region_folder: PathBuf,
     pub entities_folder: PathBuf,
     pub poi_folder: PathBuf,
+}
+
+fn savers(config: &ChunkConfig) -> (Arc<ChunkSaver>, Arc<EntitySaver>) {
+    match config {
+        ChunkConfig::Linear => (
+            Arc::new(ChunkSaver::Linear(ChunkFileManager::new(()))),
+            Arc::new(EntitySaver::Linear(ChunkFileManager::new(()))),
+        ),
+        ChunkConfig::Anvil(config) => (
+            Arc::new(ChunkSaver::Anvil(ChunkFileManager::new(config.clone()))),
+            Arc::new(EntitySaver::Anvil(ChunkFileManager::new(config.clone()))),
+        ),
+        ChunkConfig::Pump => (
+            Arc::new(ChunkSaver::Pump(ChunkFileManager::new(()))),
+            Arc::new(EntitySaver::Pump(ChunkFileManager::new(()))),
+        ),
+    }
+}
+
+async fn apply_chunks(
+    chunk_saver: &ChunkSaver,
+    entity_saver: &EntitySaver,
+    folder: &LevelFolder,
+    chunks: &[JournalChunk],
+) -> Result<(), crate::chunk::ChunkWritingError> {
+    let of = |entity| {
+        chunks
+            .iter()
+            .filter(|chunk| chunk.entity == entity)
+            .map(|chunk| (chunk.pos, chunk.nbt.clone()))
+            .collect::<Vec<_>>()
+    };
+    chunk_saver.apply(folder, &of(false)).await?;
+    entity_saver.apply(folder, &of(true)).await
+}
+
+/// Writes a journal left by a crash into the region files. Call before any level of `root`
+/// loads a chunk.
+pub async fn replay_save_point(
+    root: &std::path::Path,
+    config: &ChunkConfig,
+    worlds: &[WorldChunks],
+) -> Result<(), crate::chunk::ChunkWritingError> {
+    for world in worlds {
+        for folder in [&world.region_folder, &world.entities_folder] {
+            std::fs::create_dir_all(folder).map_err(crate::chunk::ChunkWritingError::IoError)?;
+        }
+        let folder = LevelFolder {
+            root_folder: root.to_path_buf(),
+            dim_folder: root.to_path_buf(),
+            region_folder: world.region_folder.clone(),
+            entities_folder: world.entities_folder.clone(),
+            poi_folder: root.to_path_buf(),
+        };
+        let (chunk_saver, entity_saver) = savers(config);
+        apply_chunks(&chunk_saver, &entity_saver, &folder, &world.chunks).await?;
+    }
+    Ok(())
 }
 
 /// Defers unload of a generated vein's owner while its pending work is
@@ -279,7 +347,7 @@ impl Drop for FetchTicket<'_> {
             .chunk_loading
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loading.remove_force_ticket(self.pos);
+        loading.remove_load_ticket(self.pos);
         loading.send_change();
     }
 }
@@ -413,20 +481,7 @@ impl Level {
         crate::chunk::io::init_io_pool(level_config.chunk_io_threads);
         let level_folder = Arc::new(folder);
 
-        let chunk_saver = match &level_config.chunk {
-            ChunkConfig::Linear => Arc::new(ChunkSaver::Linear(ChunkFileManager::new(()))),
-            ChunkConfig::Anvil(config) => {
-                Arc::new(ChunkSaver::Anvil(ChunkFileManager::new(config.clone())))
-            }
-            ChunkConfig::Pump => Arc::new(ChunkSaver::Pump(ChunkFileManager::new(()))),
-        };
-        let entity_saver = match &level_config.chunk {
-            ChunkConfig::Linear => Arc::new(EntitySaver::Linear(ChunkFileManager::new(()))),
-            ChunkConfig::Anvil(config) => {
-                Arc::new(EntitySaver::Anvil(ChunkFileManager::new(config.clone())))
-            }
-            ChunkConfig::Pump => Arc::new(EntitySaver::Pump(ChunkFileManager::new(()))),
-        };
+        let (chunk_saver, entity_saver) = savers(&level_config.chunk);
 
         let pending_entity_generations = Arc::new(DashMap::new());
         let level_channel = Arc::new(LevelChannel::new());
@@ -452,7 +507,10 @@ impl Level {
             tick_clock: AtomicI64::new(0),
             loaded_chunks: Arc::default(),
             io_lock: Arc::default(),
+            write_failed: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             loaded_chunk_changes: Arc::new(SegQueue::new()),
+            stalled_chunks: Arc::default(),
             finishing_veins: Mutex::default(),
             tick_dispatches: Mutex::default(),
             loaded_entity_chunks: Arc::default(),
@@ -527,6 +585,7 @@ impl Level {
                     z: pos.y,
                     data: std::sync::Mutex::new(Vec::new()),
                     live: AtomicBool::new(false),
+                    taken: false.into(),
                     dirty: AtomicBool::new(false),
                     read_failed: AtomicBool::new(read_failed),
                 })
@@ -616,6 +675,12 @@ impl Level {
 
         self.tasks.wait().await;
         self.chunk_system_tasks.wait().await;
+
+        // Nothing moves the world any more, so what is still queued can be written.
+        if !self.abandoned.load(Ordering::Acquire) {
+            self.chunk_saver.set_hold(false);
+            self.entity_saver.set_hold(false);
+        }
 
         // save all chunks currently in memory
         let chunks_to_write = self
@@ -865,10 +930,17 @@ impl Level {
         ticks.fluid_ticks.clear();
         // Block ticks may have scheduled ticks in new chunks.
         self.snapshot_scheduled_chunks(ticks);
+        ticks.fluid_chunks.clear();
+        ticks.fluid_chunks.extend(
+            ticks
+                .scheduled_chunks
+                .iter()
+                .filter(|pos| self.neighbours_available(**pos)),
+        );
         self.collect_due(
             active_chunks,
             &mut ticks.chunks_waiting_for_entities,
-            &ticks.scheduled_chunks,
+            &ticks.fluid_chunks,
             |chunk, _| &chunk.fluid_ticks,
             &mut ticks.fluid_ticks,
             &mut ticks.merge,
@@ -953,6 +1025,20 @@ impl Level {
         active_chunks: &FxHashSet<Vector2<i32>>,
     ) -> bool {
         (-1..=1).any(|dx| (-1..=1).any(|dz| active_chunks.contains(&pos.add_raw(dx, dz))))
+    }
+
+    /// Whether the fluids at `pos` can spread. They read and write in the eight chunks around
+    /// theirs, and an unloaded one reads as air and drops the write, so they wait for them like
+    /// vanilla `ChunkMap.prepareTickingChunk`. A chunk that can't finish loading doesn't count,
+    /// or it would hold these fluids forever.
+    fn neighbours_available(&self, pos: Vector2<i32>) -> bool {
+        (-1..=1).all(|dx| {
+            (-1..=1).all(|dz| {
+                let neighbour = pos.add_raw(dx, dz);
+                self.loaded_chunks.contains_key(&neighbour)
+                    || self.stalled_chunks.load().contains(&neighbour)
+            })
+        })
     }
 
     #[must_use]
@@ -1146,12 +1232,18 @@ impl Level {
     async fn fetch_chunk(self: &Arc<Self>, pos: Vector2<i32>) -> Option<SyncChunk> {
         let recv = self.chunk_listener.add_single_chunk_listener(pos);
 
+        // Another fetch may have published the chunk since the caller looked. Its listeners were
+        // notified before this one was added, so waiting would never end.
+        if let Some(chunk) = self.read_chunk_sync(&pos, Arc::clone) {
+            return Some(chunk);
+        }
+
         {
             let mut lock = self
                 .chunk_loading
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            lock.add_force_ticket(pos);
+            lock.add_load_ticket(pos);
             lock.send_change();
         };
 
@@ -1282,6 +1374,7 @@ impl Level {
                 z: pos.y,
                 data: std::sync::Mutex::new(Vec::new()),
                 live: AtomicBool::new(false),
+                taken: false.into(),
                 dirty: AtomicBool::new(false),
                 read_failed: AtomicBool::new(true),
             })
@@ -1322,6 +1415,7 @@ impl Level {
                             z: pos.y,
                             data: std::sync::Mutex::new(Vec::new()),
                             live: AtomicBool::new(false),
+                            taken: false.into(),
                             dirty: AtomicBool::new(false),
                             read_failed: AtomicBool::new(false),
                         }),
@@ -1379,11 +1473,156 @@ impl Level {
         .unwrap_or(Block::VOID_AIR.default_state.id)
     }
 
+    /// From now on saves only queue in memory and the region files change at save points
+    /// alone, so disk never holds one chunk newer than the rest.
+    pub fn hold_writes(&self) {
+        self.chunk_saver.set_hold(true);
+        self.entity_saver.set_hold(true);
+    }
+
+    /// Whether the region files change at save points alone.
+    #[must_use]
+    pub fn writes_held(&self) -> bool {
+        self.chunk_saver.is_held()
+    }
+
+    /// The last save point failed: what is queued is never written, not even on shutdown.
+    pub fn abandon_queued_writes(&self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
+
+    /// First half of a save point: copies every dirty chunk and seals the copies together
+    /// with the chunks unloaded since the last point. Call it with the world stopped. It only
+    /// copies memory; nothing is serialized or written.
+    ///
+    /// Returns how many block and entity chunks the point will write.
+    pub async fn copy_for_save_point(&self) -> (usize, usize) {
+        // Listed before looking at the writes in flight: a chunk leaving in between is in one.
+        let terrain: Vec<_> = self
+            .loaded_chunks
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        let entities: Vec<_> = self
+            .loaded_entity_chunks
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        self.wait_for_writes_in_flight().await;
+
+        let hook = self.chunk_save_hook();
+        let terrain = terrain
+            .into_par_iter()
+            .filter_map(|(pos, chunk)| {
+                if let Some(hook) = &hook {
+                    hook.before_chunk_save(&chunk, false);
+                }
+                // A queued chunk that is still loaded could change before it is written.
+                if self.chunk_saver.is_queued(pos) {
+                    chunk.mark_dirty(true);
+                }
+                chunk.take_snapshot().map(|copy| (pos, Arc::new(copy)))
+            })
+            .collect();
+        let entities = entities
+            .into_par_iter()
+            .filter_map(|(pos, chunk)| {
+                if self.entity_saver.is_queued(pos) {
+                    chunk.mark_dirty(true);
+                }
+                chunk.take_snapshot().map(|copy| (pos, Arc::new(copy)))
+            })
+            .collect();
+        (
+            self.chunk_saver.stage(&self.level_folder, terrain),
+            self.entity_saver.stage(&self.level_folder, entities),
+        )
+    }
+
+    /// Waits for the chunk writes already on their way; new ones are not waited for.
+    async fn wait_for_writes_in_flight(&self) {
+        let in_flight: Vec<_> = self
+            .io_lock
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        loop {
+            let notified = self.io_lock.1.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let pending = {
+                let lock = self
+                    .io_lock
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                in_flight.iter().any(|pos| lock.contains_key(pos))
+            };
+            if !pending {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Second half, first step: the NBT of what the copy sealed, for the journal.
+    pub async fn prepare_save_point(&self) -> Result<WorldChunks, crate::chunk::ChunkWritingError> {
+        // A write outside the save point failed since the last one.
+        if self.write_failed.swap(false, Ordering::AcqRel) {
+            return Err(crate::chunk::ChunkWritingError::IoError(
+                std::io::Error::other("a chunk write failed since the last save point"),
+            ));
+        }
+        let record = |entity| move |(pos, nbt)| JournalChunk { entity, pos, nbt };
+        let mut chunks: Vec<_> = self
+            .chunk_saver
+            .prepare()
+            .await?
+            .into_iter()
+            .map(record(false))
+            .collect();
+        chunks.extend(
+            self.entity_saver
+                .prepare()
+                .await?
+                .into_iter()
+                .map(record(true)),
+        );
+        Ok(WorldChunks {
+            region_folder: self.level_folder.region_folder.clone(),
+            entities_folder: self.level_folder.entities_folder.clone(),
+            chunks,
+        })
+    }
+
+    /// Writes and syncs what [`Self::prepare_save_point`] returned. On error the chunks stay
+    /// sealed for the next save point.
+    pub async fn apply_save_point(
+        &self,
+        world: &WorldChunks,
+    ) -> Result<(), crate::chunk::ChunkWritingError> {
+        apply_chunks(
+            &self.chunk_saver,
+            &self.entity_saver,
+            &self.level_folder,
+            &world.chunks,
+        )
+        .await
+    }
+
     /// Persist loaded terrain and entity records before publishing dependent dimension data.
     pub async fn save_chunk_snapshot(
         &self,
         positions: &[Vector2<i32>],
     ) -> Result<(), crate::chunk::ChunkWritingError> {
+        if self.abandoned.load(Ordering::Acquire) {
+            return Err(crate::chunk::ChunkWritingError::IoError(
+                std::io::Error::other("chunk writes were abandoned by a failed save point"),
+            ));
+        }
         let hook = self.chunk_save_hook();
         let mut terrain = Vec::new();
         let mut entities = Vec::new();
@@ -1440,6 +1679,7 @@ impl Level {
             .await
         {
             error!("Failed writing Chunk to disk {error}");
+            self.write_failed.store(true, Ordering::Release);
         }
     }
 
@@ -1457,6 +1697,7 @@ impl Level {
             .await
         {
             error!("Failed writing Chunk to disk {error}");
+            self.write_failed.store(true, Ordering::Release);
         }
     }
 
@@ -1558,6 +1799,15 @@ impl Level {
         let chunk = self.read_chunk_sync(&origin, Arc::clone)?;
         let min_y = chunk.section.min_y;
         let max_y = min_y + (chunk.section.count as i32) * 16 - 1;
+        // A plugin's biome has no vanilla `Biome`, so such a block goes on to the noise lookup.
+        if let Some(biome_id) = chunk.section.get_block_biome(
+            (position.0.x & 15) as usize,
+            position.0.y.clamp(min_y, max_y),
+            (position.0.z & 15) as usize,
+        ) && let Some(biome) = Biome::from_id(biome_id)
+        {
+            return Some(biome);
+        }
         let quart = crate::generation::biome::get_biome_blend_unclamped(
             self.biome_zoom_seed,
             position.0.x,
@@ -1837,6 +2087,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetching_a_chunk_that_was_just_published_returns() {
+        let folder = TempDir::new().unwrap();
+        let level = Level::from_root_folder(
+            &LevelConfig::default(),
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        )
+        .unwrap();
+        let pos = Vector2::new(0, 0);
+        // With the chunk system stopped, nothing can notify the listener anymore.
+        level.shutdown().await;
+        let chunk = ChunkData::empty_sync(pos.x, pos.y);
+        level.insert_loaded_chunk(pos, chunk.clone());
+
+        let fetched = timeout(Duration::from_secs(5), level.fetch_chunk(pos))
+            .await
+            .expect("the fetch must not wait for a notification that was already sent")
+            .unwrap();
+        assert!(Arc::ptr_eq(&chunk, &fetched));
+    }
+
+    #[tokio::test]
     async fn cleaning_entity_chunk_keeps_it_cached_until_saved() {
         let folder = TempDir::new().unwrap();
         let level = Level::from_root_folder(
@@ -1929,12 +2202,21 @@ mod tests {
         )
         .unwrap();
         for &pos in chunks {
-            level
-                .loaded_chunks
-                .insert(pos, ChunkData::empty_sync(pos.x, pos.y));
+            load_with_neighbours(&level, pos);
             set_entities_live(&level, pos, true);
         }
         level
+    }
+
+    /// Fluids only tick once the eight chunks around theirs are loaded.
+    fn load_with_neighbours(level: &Level, pos: Vector2<i32>) {
+        for (dx, dz) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))) {
+            let pos = pos.add_raw(dx, dz);
+            level
+                .loaded_chunks
+                .entry(pos)
+                .or_insert_with(|| ChunkData::empty_sync(pos.x, pos.y));
+        }
     }
 
     fn set_entities_live(level: &Level, pos: Vector2<i32>, live: bool) {
@@ -1947,6 +2229,7 @@ mod tests {
                     z: pos.y,
                     data: std::sync::Mutex::new(Vec::new()),
                     live: AtomicBool::new(false),
+                    taken: false.into(),
                     dirty: AtomicBool::new(false),
                     read_failed: AtomicBool::new(false),
                 })
@@ -2108,6 +2391,85 @@ mod tests {
 
         tick_level(&level, &mut ticks, &active);
         assert!(ticks.fluid_ticks.is_empty());
+        level.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fluid_ticks_wait_for_a_diagonal_neighbour() {
+        use crate::tick::TickPriority;
+        let folder = TempDir::new().unwrap();
+        let (pos, diagonal) = (Vector2::new(0, 0), Vector2::new(1, 1));
+        let level = tick_test_level(&folder, &[pos]);
+        let active: FxHashSet<_> = std::iter::once(pos).collect();
+        let (_, chunk) = level.loaded_chunks.remove(&diagonal).unwrap();
+        let water = BlockPos::new(15, 64, 15);
+        level.schedule_fluid_tick(&Fluid::WATER, water, 1, TickPriority::Normal);
+
+        let mut ticks = TickData::default();
+        for _ in 0..3 {
+            tick_level(&level, &mut ticks, &active);
+            assert!(ticks.fluid_ticks.is_empty());
+        }
+        level.loaded_chunks.insert(diagonal, chunk);
+        tick_level(&level, &mut ticks, &active);
+        assert_eq!(ticks.fluid_ticks.len(), 1);
+        level.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn refused_chunk_does_not_hold_fluid_ticks_beside_it() {
+        use crate::chunk::{
+            format::{anvil::WORLD_DATA_VERSION, pump::PumpFile},
+            io::RegionFile,
+        };
+        use crate::chunk_system::generation::tests::BlockRegistry;
+        use crate::tick::TickPriority;
+        let folder = TempDir::new().unwrap();
+        let level = tick_test_level(&folder, &[]);
+        level
+            .world_portal
+            .store(Arc::new(Some(Arc::new(BlockRegistry))));
+        let (refused, pos) = (Vector2::new(0, 0), Vector2::new(1, 0));
+        let mut root = NbtCompound::new();
+        root.put_int("DataVersion", WORLD_DATA_VERSION + 1);
+        let bytes = pumpkin_nbt::Nbt::new(String::new(), root).write();
+        let region_folder = &level.level_folder.region_folder;
+        let mut region =
+            PumpFile::open(&region_folder.join(PumpFile::file_name(refused)), refused).unwrap();
+        region.stage_chunk(0, PumpFile::encode_chunk(bytes, &()).unwrap());
+        region.flush(true).unwrap();
+        drop(region);
+
+        {
+            let mut loading = level.chunk_loading.lock().unwrap();
+            loading.add_load_ticket(refused);
+            loading.send_change();
+        };
+        // The other neighbours need the refused chunk to generate, so they never load either.
+        let neighbours: Vec<_> = (-1..=1)
+            .flat_map(|dx| (-1..=1).map(move |dz| pos.add_raw(dx, dz)))
+            .filter(|neighbour| *neighbour != pos)
+            .collect();
+        timeout(Duration::from_secs(30), async {
+            while !neighbours
+                .iter()
+                .all(|neighbour| level.stalled_chunks.load().contains(neighbour))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("chunks around a refused chunk stall");
+
+        level
+            .loaded_chunks
+            .insert(pos, ChunkData::empty_sync(pos.x, pos.y));
+        set_entities_live(&level, pos, true);
+        let water = BlockPos::new(24, 64, 8);
+        level.schedule_fluid_tick(&Fluid::WATER, water, 1, TickPriority::Normal);
+        let mut ticks = TickData::default();
+        tick_level(&level, &mut ticks, &std::iter::once(pos).collect());
+        assert_eq!(ticks.fluid_ticks.len(), 1);
         level.shutdown().await;
     }
 
@@ -2406,6 +2768,7 @@ mod tests {
                 z: 0,
                 data: Mutex::new(Vec::new()),
                 live: AtomicBool::new(false),
+                taken: false.into(),
                 dirty: AtomicBool::new(true),
                 read_failed: AtomicBool::new(false),
             });

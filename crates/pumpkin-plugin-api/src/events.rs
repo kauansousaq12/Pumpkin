@@ -318,6 +318,9 @@ macro_rules! event_kinds {
 mod kinds;
 pub use kinds::*;
 
+mod save_point;
+pub use save_point::SavePointHandler;
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -332,6 +335,8 @@ mod tests {
             .lines()
             .filter_map(|line| line.trim().strip_prefix("get-"))
             .filter_map(|rest| rest.split(':').next())
+            // Registered apart, through `register_save_point_handler`.
+            .filter(|name| !name.starts_with("save-point-"))
             .map(|name| format!("get_{}", name.replace('-', "_")))
             .collect();
         let in_sdk: BTreeSet<String> = KIND_GETTERS.iter().map(|name| (*name).to_owned()).collect();

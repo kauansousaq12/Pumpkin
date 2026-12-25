@@ -19,6 +19,10 @@ pub struct LevelConfig {
     #[serde(default = "default_autosave_ticks")]
     #[toml(default = Self::default().autosave_ticks)]
     pub autosave_ticks: u64,
+    /// Seconds a save point waits for its plugins to confirm before it fails.
+    #[serde(default = "default_save_point_confirm_secs")]
+    #[toml(default = Self::default().save_point_confirm_secs)]
+    pub save_point_confirm_secs: u64,
     /// Margins for ticking entities in parallel islands.
     #[serde(default)]
     #[toml(default = Self::default().entity_islands)]
@@ -83,6 +87,10 @@ impl Default for EntityIslandsConfig {
     }
 }
 
+const fn default_save_point_confirm_secs() -> u64 {
+    10
+}
+
 const fn default_autosave_ticks() -> u64 {
     6000 // Default to 5 minutes at 20 TPS
 }
@@ -93,6 +101,7 @@ impl Default for LevelConfig {
             chunk: ChunkConfig::default(),
             lighting: LightingEngineConfig::default(),
             autosave_ticks: default_autosave_ticks(),
+            save_point_confirm_secs: default_save_point_confirm_secs(),
             entity_islands: EntityIslandsConfig::default(),
             chunk_io_threads: 0,
         }
