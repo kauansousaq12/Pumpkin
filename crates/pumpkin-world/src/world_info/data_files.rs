@@ -22,6 +22,9 @@ use crate::world_info::{
 const FORCED_TICKET_LEVEL: i32 = 31;
 const CHUNK_TICKETS_FILE: &str = "chunk_tickets.dat";
 const RAIDS_FILE: &str = "raids.dat";
+const WORLD_BORDER_FILE: &str = "world_border.dat";
+/// Vanilla `WorldBorder.MAX_CENTER_COORDINATE`.
+const MAX_BORDER_CENTER: f64 = 2.999_998_4E7;
 const MAP_INDEX_FILE: &str = "maps/last_id.dat";
 pub const NO_MAP_ID: i32 = -1;
 pub const MAP_COLORS_LEN: usize = 128 * 128;
@@ -1312,6 +1315,96 @@ pub fn write_raids(dimension_folder: &Path, data: &RaidsData) -> Result<(), Worl
     write_saved_data(dimension_folder, RAIDS_FILE, inner)
 }
 
+/// Vanilla `WorldBorder.Settings`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldBorderData {
+    pub center_x: f64,
+    pub center_z: f64,
+    pub damage_per_block: f64,
+    pub safe_zone: f64,
+    pub warning_blocks: i32,
+    pub warning_time: i32,
+    pub size: f64,
+    pub lerp_time: i64,
+    pub lerp_target: f64,
+}
+
+impl Default for WorldBorderData {
+    fn default() -> Self {
+        Self {
+            center_x: 0.0,
+            center_z: 0.0,
+            damage_per_block: 0.2,
+            safe_zone: 5.0,
+            warning_blocks: 5,
+            warning_time: 300,
+            size: 5.999_996_8E7,
+            lerp_time: 0,
+            lerp_target: 0.0,
+        }
+    }
+}
+
+#[must_use]
+pub fn read_world_border(dimension_folder: &Path) -> WorldBorderData {
+    match read_saved_data(dimension_folder, WORLD_BORDER_FILE) {
+        Ok(Some(data)) => parse_world_border(&data).unwrap_or_else(|| {
+            warn!(
+                "Ignoring invalid world border in {}",
+                dimension_folder.display()
+            );
+            WorldBorderData::default()
+        }),
+        Ok(None) => WorldBorderData::default(),
+        Err(error) => {
+            warn!(
+                "Failed to load world border in {}: {error}",
+                dimension_folder.display()
+            );
+            WorldBorderData::default()
+        }
+    }
+}
+
+fn parse_world_border(data: &NbtCompound) -> Option<WorldBorderData> {
+    let number = |key: &str| match data.get(key)? {
+        NbtTag::Double(v) => Some(*v),
+        NbtTag::Float(v) => Some(f64::from(*v)),
+        NbtTag::Long(v) => Some(*v as f64),
+        _ => get_lenient_i32(data, key).map(f64::from),
+    };
+    let center = |key: &str| number(key).filter(|v| v.abs() <= MAX_BORDER_CENTER);
+    Some(WorldBorderData {
+        center_x: center("center_x")?,
+        center_z: center("center_z")?,
+        damage_per_block: number("damage_per_block")?,
+        safe_zone: number("safe_zone")?,
+        warning_blocks: number("warning_blocks")? as i32,
+        warning_time: number("warning_time")? as i32,
+        size: number("size")?,
+        lerp_time: number("lerp_time")? as i64,
+        lerp_target: number("lerp_target")?,
+    })
+}
+
+pub fn write_world_border(
+    dimension_folder: &Path,
+    data: &WorldBorderData,
+) -> Result<(), WorldInfoError> {
+    let mut inner = NbtCompound::new();
+    inner.put_double("center_x", data.center_x);
+    inner.put_double("center_z", data.center_z);
+    inner.put_double("damage_per_block", data.damage_per_block);
+    inner.put_double("safe_zone", data.safe_zone);
+    inner.put_int("warning_blocks", data.warning_blocks);
+    inner.put_int("warning_time", data.warning_time);
+    inner.put_double("size", data.size);
+    inner.put_long("lerp_time", data.lerp_time);
+    inner.put_double("lerp_target", data.lerp_target);
+
+    write_saved_data(dimension_folder, WORLD_BORDER_FILE, inner)
+}
+
 pub fn write_saved_data(
     dimension_folder: &Path,
     name: &str,
@@ -1377,6 +1470,22 @@ mod tests {
         write_raids(dir.path(), &saved)?;
         let loaded = read_raids(dir.path());
         assert_eq!(loaded, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn world_border_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(read_world_border(dir.path()), WorldBorderData::default());
+
+        let border = WorldBorderData {
+            center_x: -120.5,
+            size: 200_000.0,
+            warning_blocks: 9,
+            ..WorldBorderData::default()
+        };
+        write_world_border(dir.path(), &border)?;
+        assert_eq!(read_world_border(dir.path()), border);
         Ok(())
     }
 
