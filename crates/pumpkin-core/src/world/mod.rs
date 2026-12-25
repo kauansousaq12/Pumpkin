@@ -19,6 +19,7 @@ use pumpkin_protocol::bedrock::client::{
     block_actor_data::CBlockActorData,
 };
 use pumpkin_protocol::bedrock::network_item::NetworkItemDescriptor;
+use pumpkin_world::chunk::io::journal::SavedData;
 use pumpkin_world::generation::proto_chunk::GenerationCache;
 use pumpkin_world::poi::{PoiStorage, SectionPos};
 use pumpkin_world::tick::OrderedTick;
@@ -6997,36 +6998,36 @@ impl World {
         }
     }
 
-    /// The fight as it is while the world stands still for a save point, with the arena
+    /// The fight file as it is while the world stands still for a save point, with the arena
     /// revision it belongs to. `None` while the arena is half changed: the file on disk stays.
-    pub(crate) fn dragon_fight_for_save_point(&self) -> Option<(u64, NbtCompound)> {
-        let fight = self
-            .dragon_fight
-            .as_ref()?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (fight.arena_updates == 0).then(|| (fight.arena_revision, fight.save()))
+    pub(crate) fn dragon_fight_for_save_point(&self) -> Result<Option<(u64, SavedData)>, String> {
+        let Some(mutex) = &self.dragon_fight else {
+            return Ok(None);
+        };
+        let (revision, data) = {
+            let fight = mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if fight.arena_updates != 0 {
+                return Ok(None);
+            }
+            (fight.arena_revision, fight.save())
+        };
+        let mut nbt = Vec::new();
+        pumpkin_nbt::nbt_compress::write_gzip_compound_tag(data, &mut nbt)
+            .map_err(|err| format!("Failed to serialize dragon fight: {err}"))?;
+        Ok(Some((
+            revision,
+            SavedData {
+                dimension_folder: self.level.level_folder.dim_folder.clone(),
+                name: dragon_fight::SAVE_FILE.into(),
+                nbt: nbt.into(),
+            },
+        )))
     }
 
-    /// Writes what [`Self::dragon_fight_for_save_point`] returned, once the point's chunks are
-    /// on disk.
-    pub(crate) async fn write_dragon_fight(
-        &self,
-        revision: u64,
-        data: NbtCompound,
-    ) -> Result<(), String> {
-        let _save_guard = self.dimension_data_save_lock.lock().await;
-        let folder = self.level.level_folder.dim_folder.clone();
-        tokio::task::spawn_blocking(move || {
-            pumpkin_world::world_info::data_files::write_saved_data(
-                &folder,
-                dragon_fight::SAVE_FILE,
-                data,
-            )
-        })
-        .await
-        .map_err(|err| format!("Dragon fight save task failed: {err}"))?
-        .map_err(|err| format!("Failed to save dragon fight: {err}"))?;
+    /// The point carrying that revision is on disk.
+    pub(crate) fn dragon_fight_saved(&self, revision: u64) {
         if let Some(mutex) = &self.dragon_fight {
             let mut fight = mutex
                 .lock()
@@ -7035,7 +7036,6 @@ impl World {
                 Self::arena_saved(&mut fight);
             }
         }
-        Ok(())
     }
 
     async fn save_dimension_data(&self, save_all_entities: bool) -> Result<(), String> {

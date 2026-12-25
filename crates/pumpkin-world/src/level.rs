@@ -1,3 +1,4 @@
+use crate::chunk::io::journal::{JournalChunk, WorldChunks};
 use crate::chunk_system::{ChunkListener, ChunkLoading, GenerationSchedule, LevelChannel};
 use crate::generation::generator::WorldGenerator;
 use crate::lighting::DynamicLightEngine;
@@ -191,6 +192,64 @@ pub struct LevelFolder {
     pub region_folder: PathBuf,
     pub entities_folder: PathBuf,
     pub poi_folder: PathBuf,
+}
+
+fn savers(config: &ChunkConfig) -> (Arc<ChunkSaver>, Arc<EntitySaver>) {
+    match config {
+        ChunkConfig::Linear => (
+            Arc::new(ChunkSaver::Linear(ChunkFileManager::new(()))),
+            Arc::new(EntitySaver::Linear(ChunkFileManager::new(()))),
+        ),
+        ChunkConfig::Anvil(config) => (
+            Arc::new(ChunkSaver::Anvil(ChunkFileManager::new(config.clone()))),
+            Arc::new(EntitySaver::Anvil(ChunkFileManager::new(config.clone()))),
+        ),
+        ChunkConfig::Pump => (
+            Arc::new(ChunkSaver::Pump(ChunkFileManager::new(()))),
+            Arc::new(EntitySaver::Pump(ChunkFileManager::new(()))),
+        ),
+    }
+}
+
+async fn apply_chunks(
+    chunk_saver: &ChunkSaver,
+    entity_saver: &EntitySaver,
+    folder: &LevelFolder,
+    chunks: &[JournalChunk],
+) -> Result<(), crate::chunk::ChunkWritingError> {
+    let of = |entity| {
+        chunks
+            .iter()
+            .filter(|chunk| chunk.entity == entity)
+            .map(|chunk| (chunk.pos, chunk.nbt.clone()))
+            .collect::<Vec<_>>()
+    };
+    chunk_saver.apply(folder, &of(false)).await?;
+    entity_saver.apply(folder, &of(true)).await
+}
+
+/// Writes a journal left by a crash into the region files. Call before any level of `root`
+/// loads a chunk.
+pub async fn replay_save_point(
+    root: &std::path::Path,
+    config: &ChunkConfig,
+    worlds: &[WorldChunks],
+) -> Result<(), crate::chunk::ChunkWritingError> {
+    for world in worlds {
+        for folder in [&world.region_folder, &world.entities_folder] {
+            std::fs::create_dir_all(folder).map_err(crate::chunk::ChunkWritingError::IoError)?;
+        }
+        let folder = LevelFolder {
+            root_folder: root.to_path_buf(),
+            dim_folder: root.to_path_buf(),
+            region_folder: world.region_folder.clone(),
+            entities_folder: world.entities_folder.clone(),
+            poi_folder: root.to_path_buf(),
+        };
+        let (chunk_saver, entity_saver) = savers(config);
+        apply_chunks(&chunk_saver, &entity_saver, &folder, &world.chunks).await?;
+    }
+    Ok(())
 }
 
 /// Defers unload of a generated vein's owner while its pending work is
@@ -422,20 +481,7 @@ impl Level {
         crate::chunk::io::init_io_pool(level_config.chunk_io_threads);
         let level_folder = Arc::new(folder);
 
-        let chunk_saver = match &level_config.chunk {
-            ChunkConfig::Linear => Arc::new(ChunkSaver::Linear(ChunkFileManager::new(()))),
-            ChunkConfig::Anvil(config) => {
-                Arc::new(ChunkSaver::Anvil(ChunkFileManager::new(config.clone())))
-            }
-            ChunkConfig::Pump => Arc::new(ChunkSaver::Pump(ChunkFileManager::new(()))),
-        };
-        let entity_saver = match &level_config.chunk {
-            ChunkConfig::Linear => Arc::new(EntitySaver::Linear(ChunkFileManager::new(()))),
-            ChunkConfig::Anvil(config) => {
-                Arc::new(EntitySaver::Anvil(ChunkFileManager::new(config.clone())))
-            }
-            ChunkConfig::Pump => Arc::new(EntitySaver::Pump(ChunkFileManager::new(()))),
-        };
+        let (chunk_saver, entity_saver) = savers(&level_config.chunk);
 
         let pending_entity_generations = Arc::new(DashMap::new());
         let level_channel = Arc::new(LevelChannel::new());
@@ -1519,18 +1565,49 @@ impl Level {
         }
     }
 
-    /// Second half: writes and syncs what the copy sealed. On error the chunks stay queued
-    /// for the next save point.
-    pub async fn commit_save_point(&self) -> Result<(), crate::chunk::ChunkWritingError> {
-        self.chunk_saver.commit().await?;
-        self.entity_saver.commit().await?;
+    /// Second half, first step: the NBT of what the copy sealed, for the journal.
+    pub async fn prepare_save_point(&self) -> Result<WorldChunks, crate::chunk::ChunkWritingError> {
         // A write outside the save point failed since the last one.
         if self.write_failed.swap(false, Ordering::AcqRel) {
             return Err(crate::chunk::ChunkWritingError::IoError(
                 std::io::Error::other("a chunk write failed since the last save point"),
             ));
         }
-        Ok(())
+        let record = |entity| move |(pos, nbt)| JournalChunk { entity, pos, nbt };
+        let mut chunks: Vec<_> = self
+            .chunk_saver
+            .prepare()
+            .await?
+            .into_iter()
+            .map(record(false))
+            .collect();
+        chunks.extend(
+            self.entity_saver
+                .prepare()
+                .await?
+                .into_iter()
+                .map(record(true)),
+        );
+        Ok(WorldChunks {
+            region_folder: self.level_folder.region_folder.clone(),
+            entities_folder: self.level_folder.entities_folder.clone(),
+            chunks,
+        })
+    }
+
+    /// Writes and syncs what [`Self::prepare_save_point`] returned. On error the chunks stay
+    /// sealed for the next save point.
+    pub async fn apply_save_point(
+        &self,
+        world: &WorldChunks,
+    ) -> Result<(), crate::chunk::ChunkWritingError> {
+        apply_chunks(
+            &self.chunk_saver,
+            &self.entity_saver,
+            &self.level_folder,
+            &world.chunks,
+        )
+        .await
     }
 
     /// Persist loaded terrain and entity records before publishing dependent dimension data.
