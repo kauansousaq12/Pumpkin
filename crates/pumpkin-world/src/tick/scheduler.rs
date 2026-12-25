@@ -119,6 +119,7 @@ pub struct ChunkTickScheduler<T> {
     inner: Mutex<ChunkTickSchedulerInner<T>>,
 }
 
+#[derive(Clone)]
 struct ChunkTickSchedulerInner<T> {
     queue: BinaryHeap<Reverse<OrderedTick<T>>>,
     queued_ticks: FxHashSet<(BlockPos, T)>,
@@ -149,6 +150,14 @@ impl<T: Copy> ChunkTickSchedulerInner<T> {
 }
 
 impl<'a, T: std::hash::Hash + Eq> ChunkTickScheduler<&'a T> {
+    /// Copy of the queue, the pending ticks and the clock, taken under one lock.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> Self {
+        Self {
+            inner: Mutex::new(self.lock().clone()),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, ChunkTickSchedulerInner<&'a T>> {
         self.inner
             .lock()

@@ -97,10 +97,65 @@ const MIN_PARALLEL_ENTITIES: usize = 16;
 const SERIAL_PROBE_INTERVAL: u8 = 20;
 const PARALLEL_SHARE_DIVISOR: usize = 4;
 
+/// Ticks timed each way before choosing.
+const COST_PROBE_TICKS: usize = 20;
+/// Ticks the choice holds before both ways are timed again.
+const COST_HOLD_TICKS: u16 = 1200;
+
+/// Keeps entity ticks in series while planning and running islands costs more than that.
+#[derive(Default)]
+pub(in crate::world) struct CostGuard {
+    islands: Vec<u64>,
+    series: Vec<u64>,
+    hold: u16,
+    series_won: bool,
+}
+
+impl CostGuard {
+    /// Islands are timed first, then series, then the cheaper one holds.
+    const fn wants_islands(&self) -> bool {
+        if self.hold > 0 {
+            !self.series_won
+        } else {
+            self.islands.len() < COST_PROBE_TICKS
+        }
+    }
+
+    /// Takes the time one tick spent on each entity. A tick that did not run the way being
+    /// timed, such as a rejected plan, is no sample.
+    pub(in crate::world) fn record(&mut self, used_islands: bool, nanos_per_entity: u64) {
+        if self.hold > 0 {
+            self.hold -= 1;
+            return;
+        }
+        if used_islands != self.wants_islands() {
+            return;
+        }
+        if used_islands {
+            self.islands.push(nanos_per_entity);
+        } else {
+            self.series.push(nanos_per_entity);
+        }
+        if self.series.len() == COST_PROBE_TICKS {
+            self.series_won = median(&mut self.series) <= median(&mut self.islands);
+            self.hold = COST_HOLD_TICKS;
+            self.islands.clear();
+            self.series.clear();
+        }
+    }
+}
+
+/// Spikes, such as a save point, must not decide on their own.
+fn median(samples: &mut [u64]) -> u64 {
+    samples.sort_unstable();
+    samples[samples.len() / 2]
+}
+
 #[derive(Default)]
 pub(in crate::world) struct Schedule {
     entity_count: usize,
     ticks_until_probe: u8,
+    pub(in crate::world) cost: CostGuard,
 }
 
 impl Schedule {
@@ -109,7 +164,7 @@ impl Schedule {
             self.entity_count = entity_count;
             self.ticks_until_probe = 0;
         }
-        if entity_count < MIN_PARALLEL_ENTITIES {
+        if entity_count < MIN_PARALLEL_ENTITIES || !self.cost.wants_islands() {
             return false;
         }
         if self.ticks_until_probe > 0 {
@@ -117,6 +172,12 @@ impl Schedule {
             return false;
         }
         true
+    }
+
+    /// Entity count of the last tick that was allowed to plan islands.
+    #[cfg(test)]
+    pub(in crate::world) const fn planned_entity_count(&self) -> usize {
+        self.entity_count
     }
 
     pub(in crate::world) const fn record_plan(&mut self, largest_island: usize) -> bool {
@@ -1193,6 +1254,33 @@ impl DisjointSets {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_cheaper_way_of_ticking_entities_wins_and_is_timed_again() {
+        let timed = |islands: u64, series: u64| {
+            let mut guard = super::CostGuard::default();
+            for _ in 0..super::COST_PROBE_TICKS {
+                assert!(guard.wants_islands());
+                // A rejected plan is no sample.
+                guard.record(false, 1);
+                guard.record(true, islands);
+            }
+            for _ in 0..super::COST_PROBE_TICKS {
+                assert!(!guard.wants_islands());
+                guard.record(false, series);
+            }
+            guard
+        };
+
+        assert!(timed(5, 9).wants_islands());
+        assert!(!timed(9, 9).wants_islands());
+        let mut guard = timed(9, 5);
+        for _ in 0..super::COST_HOLD_TICKS {
+            assert!(!guard.wants_islands());
+            guard.record(false, 5);
+        }
+        assert!(guard.wants_islands());
+    }
+
     use super::*;
     use crate::Server;
     use crate::{
