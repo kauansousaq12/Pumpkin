@@ -260,6 +260,7 @@ impl SavePoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use crate::{
         entity::ai::test_support,
         plugin::{BoxFuture, EventPriority, EventRwHandler},
@@ -402,6 +403,49 @@ mod tests {
         assert_eq!(server.save_points.last().0, 2);
         assert_eq!(*finished.lock().unwrap(), [(1, false), (2, true)]);
         assert!(std::fs::read_dir(&region).unwrap().next().is_some());
+        server.shutdown().await;
+    }
+
+    /// Whether the tick count stood still while this handler held the point open.
+    struct Held(Arc<Mutex<Option<bool>>>);
+
+    impl EventRwHandler<SavePointStartedEvent> for Held {
+        fn handle<'a>(
+            &'a self,
+            server: &'a Arc<Server>,
+            _event: &'a mut SavePointStartedEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                let before = server.tick_count.load(Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let after = server.tick_count.load(Ordering::Relaxed);
+                *self.0.lock().unwrap() = Some(before == after);
+            })
+        }
+    }
+
+    /// Player packets are only handled inside the tick, so none is handled during a copy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ticker_does_not_tick_while_a_point_copies() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = test_support::server(&folder).await.unwrap();
+        let held = Arc::new(Mutex::new(None));
+        server
+            .plugin_manager
+            .register_blocking::<SavePointStartedEvent, _>(
+                Arc::new(Held(held.clone())),
+                EventPriority::Normal,
+                None,
+            );
+        server.save_points.request();
+        crate::server::ticker::Ticker::spawn(server.clone()).unwrap();
+        while server.save_points.last().0 == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(*held.lock().unwrap(), Some(true));
+        let ticks = server.tick_count.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(server.tick_count.load(Ordering::Relaxed) > ticks);
         server.shutdown().await;
     }
 }
