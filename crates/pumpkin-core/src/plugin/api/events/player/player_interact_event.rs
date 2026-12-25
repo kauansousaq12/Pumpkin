@@ -71,6 +71,11 @@ pub enum InteractAction {
 
     /// Right-clicking a block
     RightClickBlock,
+
+    /// Stepping or landing on a block that is about to change because of it, such as farmland
+    /// or turtle eggs. Neither a left nor a right click: `clicked_pos` is the block,
+    /// `clicked_face` is empty and `hand` carries no meaning.
+    Physical,
 }
 
 impl InteractAction {

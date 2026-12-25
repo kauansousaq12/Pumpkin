@@ -171,7 +171,7 @@ impl<S: Stepping + Send + Sync, M: MoveToTargetPos + Send + Sync> Goal
         }
 
         if counter > 60 {
-            if !crate::block::mob_may_step(&world, mob, &tweak_pos) {
+            if !crate::block::may_trample(&world, mob, &tweak_pos) {
                 // Cancelled: ask again only after another full stomp.
                 self.counter = 0;
                 return;
