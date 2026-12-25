@@ -108,7 +108,9 @@ pub struct DialogLink {
     pub url: String,
 }
 
-/// Reads a dialog a plugin built itself: one unnamed NBT compound in the server's format.
+/// Reads a dialog a plugin built itself.
+///
+/// It is one unnamed NBT compound in the server's format.
 /// Only the framing, the size and the presence of `type` are checked; the client rejects
 /// anything else that is not a dialog.
 pub fn parse_dialog_nbt(bytes: &[u8]) -> Result<NbtCompound, String> {
