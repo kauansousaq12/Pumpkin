@@ -1741,6 +1741,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, clippy::useless_let_if_seq)]
     fn partition_matches_pairwise_connected_components() {
         use rand::{RngExt, SeedableRng, rngs::StdRng};
 
