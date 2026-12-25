@@ -57,7 +57,17 @@ const MAX_CONTACT_SECTIONS: i64 = 64;
 const MAX_CONTACT_BLOCKS: usize = 4096;
 
 // Cell operations and candidate visits allowed in each planning phase.
-const MAX_PLANNING_WORK: usize = 262_144;
+const MAX_PLANNING_WORK: usize = 1 << 20;
+
+thread_local! {
+    /// Set when this thread's planning runs out of budget.
+    static OVER_BUDGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether planning on this thread ran out of budget since the last call.
+pub(in crate::world) fn take_over_budget() -> bool {
+    OVER_BUDGET.replace(false)
+}
 
 struct PlanningBudget {
     remaining: usize,
@@ -73,7 +83,11 @@ impl Default for PlanningBudget {
 
 impl PlanningBudget {
     fn spend(&mut self, work: usize) -> Option<()> {
-        self.remaining = self.remaining.checked_sub(work)?;
+        let Some(remaining) = self.remaining.checked_sub(work) else {
+            OVER_BUDGET.set(true);
+            return None;
+        };
+        self.remaining = remaining;
         Some(())
     }
 
@@ -109,6 +123,10 @@ pub(in crate::world) struct CostGuard {
     series: Vec<u64>,
     hold: u16,
     series_won: bool,
+    /// This tick's plan ran over budget.
+    refused: bool,
+    /// Over-budget plans since the current choice was made.
+    refusals: usize,
 }
 
 impl CostGuard {
@@ -121,13 +139,28 @@ impl CostGuard {
         }
     }
 
+    /// This tick's plan ran over budget: it cost its time and the tick ran in series anyway.
+    pub(in crate::world) const fn refused_over_budget(&mut self) {
+        self.refused = true;
+    }
+
     /// Takes the time one tick spent on each entity. A tick that did not run the way being
-    /// timed, such as a rejected plan, is no sample.
+    /// timed is no sample, except that a plan over budget counts as the price of islands.
+    /// Other rejected plans do not count.
     pub(in crate::world) fn record(&mut self, used_islands: bool, nanos_per_entity: u64) {
+        let refused = std::mem::take(&mut self.refused);
         if self.hold > 0 {
             self.hold -= 1;
+            if refused {
+                self.refusals += 1;
+                // The load outgrew the budget while islands held: time both ways again.
+                if self.refusals == COST_PROBE_TICKS {
+                    self.hold = 0;
+                }
+            }
             return;
         }
+        let used_islands = used_islands || refused;
         if used_islands != self.wants_islands() {
             return;
         }
@@ -139,6 +172,7 @@ impl CostGuard {
         if self.series.len() == COST_PROBE_TICKS {
             self.series_won = median(&mut self.series) <= median(&mut self.islands);
             self.hold = COST_HOLD_TICKS;
+            self.refusals = 0;
             self.islands.clear();
             self.series.clear();
         }
@@ -1297,6 +1331,45 @@ mod tests {
         assert!(guard.wants_islands());
     }
 
+    /// Without counting refusals, a world over budget plans every probe interval for ever:
+    /// 150 attempts in these ticks.
+    #[test]
+    fn a_plan_always_over_budget_is_only_tried_while_timing() {
+        let mut schedule = super::Schedule::default();
+        let mut attempts = 0;
+        for _ in 0..3000 {
+            let planned = schedule.should_plan(2000);
+            if planned {
+                attempts += 1;
+                schedule.record_plan(2000);
+                schedule.cost.refused_over_budget();
+            }
+            schedule.cost.record(false, if planned { 13 } else { 10 });
+        }
+        assert_eq!(attempts, 2 * super::COST_PROBE_TICKS);
+    }
+
+    #[test]
+    fn refusals_while_islands_hold_end_the_hold() {
+        let mut guard = super::CostGuard::default();
+        for used_islands in [true, false] {
+            for _ in 0..super::COST_PROBE_TICKS {
+                guard.record(used_islands, if used_islands { 5 } else { 9 });
+            }
+        }
+        let refuse = |guard: &mut super::CostGuard, times: usize| {
+            for _ in 0..times {
+                guard.refused_over_budget();
+                guard.record(false, 13);
+            }
+        };
+        // Ends the hold, then 19 of the 20 new island samples.
+        refuse(&mut guard, 2 * super::COST_PROBE_TICKS - 1);
+        assert!(guard.wants_islands());
+        refuse(&mut guard, 1);
+        assert!(!guard.wants_islands(), "series must be timed now");
+    }
+
     use super::*;
     use crate::Server;
     use crate::{
@@ -1655,7 +1728,7 @@ mod tests {
         }
         let work = partition(&nodes, &[], &players).map(|planned| planned.work);
         assert!(
-            work.is_some_and(|work| work < MAX_PLANNING_WORK),
+            work.is_some_and(|work| work <= MAX_PLANNING_WORK / 2),
             "planning work {work:?} of {MAX_PLANNING_WORK}"
         );
     }

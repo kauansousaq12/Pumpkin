@@ -2025,6 +2025,8 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .should_plan(tickable.len());
         if plan_islands {
+            // Clears what other planning on this thread left behind.
+            entity_islands::take_over_budget();
             let islands = (|| {
                 let mut passive_writes = Vec::new();
                 let observes_block_writes =
@@ -2084,6 +2086,13 @@ impl World {
                     .sort_by_key(|island| std::cmp::Reverse(island.len()));
                 Some(islands)
             })();
+            if entity_islands::take_over_budget() {
+                self.island_schedule
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .cost
+                    .refused_over_budget();
+            }
             let parallel = self
                 .island_schedule
                 .lock()
