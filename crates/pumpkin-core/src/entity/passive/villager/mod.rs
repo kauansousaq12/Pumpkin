@@ -1557,6 +1557,17 @@ impl Mob for VillagerEntity {
             nbt.put_long("LastGossipShare", last_gossip_share);
         }
 
+        if let Some(bed) = *self
+            .sleeping_pos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            nbt.put(
+                "sleeping_pos",
+                NbtTag::IntArray(vec![bed.0.x, bed.0.y, bed.0.z]),
+            );
+        }
+
         let offers = self
             .offers
             .lock()
@@ -1651,6 +1662,9 @@ impl Mob for VillagerEntity {
         }
         if let Some(xp) = nbt.get_int("Xp") {
             self.xp.store(xp, Ordering::Relaxed);
+        }
+        if let Some(&[x, y, z]) = nbt.get_int_array("sleeping_pos") {
+            self.restore_sleeping(BlockPos::new(x, y, z));
         }
         if let Some(restock) = nbt.get_long("LastRestock") {
             self.last_restock_time.store(restock, Ordering::Relaxed);
@@ -1992,11 +2006,47 @@ impl Mob for VillagerEntity {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use pumpkin_data::data_component_impl::{EnchantmentsImpl, StoredEnchantmentsImpl};
+    use pumpkin_data::entity::{EntityPose, EntityType};
     use pumpkin_data::villager::VillagerTradeModifier;
     use pumpkin_protocol::java::client::play::Metadata;
+    use pumpkin_util::math::vector3::Vector3;
     use pumpkin_util::version::JavaMinecraftVersion;
 
     use super::*;
+
+    /// Saved asleep and loaded again, a villager must still own its bed, or nothing frees it.
+    #[tokio::test]
+    async fn a_sleeping_villager_is_still_asleep_after_reloading()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        let villager = || {
+            VillagerEntity::new(Entity::new(
+                world.clone(),
+                Vector3::new(0.5, 64.0, 0.5),
+                &EntityType::VILLAGER,
+            ))
+        };
+        let bed = BlockPos::new(0, 64, 0);
+        let sleeper = villager();
+        sleeper.restore_sleeping(bed);
+        let mut saved = NbtCompound::new();
+        sleeper.mob_write_nbt(&mut saved);
+
+        let restored = villager();
+        restored.mob_read_nbt(&saved);
+
+        assert!(restored.is_sleeping());
+        assert_eq!(restored.get_entity().pose.load(), EntityPose::Sleeping);
+        let mut again = NbtCompound::new();
+        restored.mob_write_nbt(&mut again);
+        assert_eq!(
+            again.get_int_array("sleeping_pos"),
+            Some([0, 64, 0].as_slice())
+        );
+        world.level.shutdown().await;
+        Ok(())
+    }
 
     #[test]
     fn villager_data_metadata_uses_the_villager_tracker_slot() {
