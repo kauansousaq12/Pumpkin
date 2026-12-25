@@ -17,7 +17,7 @@ use pumpkin_data::{item_stack::ItemStack, screen::WindowType};
 use crate::{
     player::player_inventory::PlayerInventory,
     screen_handler::{InventoryPlayer, ScreenHandler, ScreenHandlerBehaviour, ScreenProperty},
-    slot::NormalSlot,
+    slot::{FilteredSlot, NormalSlot, Slot},
     window_property::PropertyDelegate,
 };
 
@@ -39,6 +39,23 @@ pub fn create_generic_9x3(
         9,
         player.is_spectator(),
     )
+}
+
+/// Creates the menu of a shulker box, which refuses other shulker boxes.
+pub fn create_shulker_box(
+    sync_id: u8,
+    player_inventory: &Arc<PlayerInventory>,
+    inventory: Arc<dyn Inventory>,
+    player: &dyn InventoryPlayer,
+) -> GenericContainerScreenHandler {
+    let mut handler = create_generic_9x3(sync_id, player_inventory, inventory.clone(), player);
+    // The container slots come first, and a slot's id is its index.
+    for (index, slot) in handler.behaviour.slots.iter_mut().take(27).enumerate() {
+        let filtered = FilteredSlot::new(inventory.clone(), index);
+        filtered.set_id(index);
+        *slot = Arc::new(filtered);
+    }
+    handler
 }
 
 pub fn create_jukebox(
