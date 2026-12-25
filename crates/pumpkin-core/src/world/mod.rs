@@ -1890,7 +1890,6 @@ impl World {
             for index in deferred {
                 discard_peaceful_mob(index);
             }
-            order::set_entity_order(None);
         } else {
             let ticking = std::cell::OnceCell::new();
             for (index, entity) in tickable.iter().enumerate() {
@@ -1918,8 +1917,8 @@ impl World {
                     tick_passengers(entity.as_ref(), ticking, server);
                 }
             }
-            order::set_entity_order(None);
         }
+        order::set_entity_order(None);
         self.order_tick_spawns();
         let entity_elapsed = t_entities.elapsed();
 
