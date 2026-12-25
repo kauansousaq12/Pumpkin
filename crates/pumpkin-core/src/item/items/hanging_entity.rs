@@ -69,6 +69,7 @@ impl ItemMetadata for HangingEntityItem {
 }
 
 impl ItemBehaviour for HangingEntityItem {
+    #[expect(clippy::too_many_lines)]
     fn use_on_block(
         &self,
         item: &mut ItemStack,

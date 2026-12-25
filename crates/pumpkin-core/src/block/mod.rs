@@ -427,6 +427,7 @@ pub struct PlayerPlacedArgs<'a> {
 
 /// Asks plugins whether an entity may change a block by stepping on it. Call it only when the
 /// block is about to change.
+#[expect(clippy::option_if_let_else, reason = "two events, not one value")]
 pub(crate) fn may_trample(world: &World, entity: &dyn EntityBase, position: &BlockPos) -> bool {
     use crate::plugin::api::events::{
         entity::entity_interact::EntityInteractEvent,

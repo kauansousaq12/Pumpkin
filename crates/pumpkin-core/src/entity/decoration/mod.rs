@@ -60,30 +60,26 @@ fn hanging_break_allowed(
         return true;
     };
     let remover = cause.and_then(|cause| world.get_entity_by_id(cause.get_entity().entity_id));
-    match remover {
-        Some(remover) => {
-            let mut event = HangingBreakByEntityEvent::new(hanging, remover);
-            event.shooter_uuid = crate::entity::projectile::owner::shooter_uuid(source);
-            !server
-                .plugin_manager
-                .fire_blocking(&server, event)
-                .cancelled
-        }
-        None => {
-            let reason = if damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_EXPLOSION) {
-                HangingBreakReason::Explosion
-            } else if cause.is_some() {
-                HangingBreakReason::Entity
-            } else {
-                HangingBreakReason::Other
-            };
-            let event = HangingBreakEvent::new(hanging, None, reason);
-            !server
-                .plugin_manager
-                .fire_blocking(&server, event)
-                .cancelled
-        }
+    if let Some(remover) = remover {
+        let mut event = HangingBreakByEntityEvent::new(hanging, remover);
+        event.shooter_uuid = crate::entity::projectile::owner::shooter_uuid(source);
+        return !server
+            .plugin_manager
+            .fire_blocking(&server, event)
+            .cancelled;
     }
+    let reason = if damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_EXPLOSION) {
+        HangingBreakReason::Explosion
+    } else if cause.is_some() {
+        HangingBreakReason::Entity
+    } else {
+        HangingBreakReason::Other
+    };
+    let event = HangingBreakEvent::new(hanging, None, reason);
+    !server
+        .plugin_manager
+        .fire_blocking(&server, event)
+        .cancelled
 }
 
 fn kill_with_damage(
