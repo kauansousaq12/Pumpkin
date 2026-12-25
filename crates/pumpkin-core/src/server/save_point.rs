@@ -583,7 +583,12 @@ impl SavePoints {
             state.written = (number, nonce);
             state.written_at = copied_at;
             drop(state);
+            let [nbt, packed] = pumpkin_world::chunk::io::ENCODED
+                .each_ref()
+                .map(|count| count.swap(0, std::sync::atomic::Ordering::Relaxed));
             info!("Save point {number} on disk after {:?}", started.elapsed());
+            info!("MEDIR point={number} nbt_bytes={nbt} packed_bytes={packed}");
+            info!("MEDIR point={number} nbt_bytes={nbt} packed_bytes={packed}");
         }
         let written = error.is_none();
         server

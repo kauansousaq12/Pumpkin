@@ -802,7 +802,11 @@ impl RegionFile for AnvilRegion {
         nbt: Bytes,
         config: &AnvilChunkConfig,
     ) -> Result<AnvilChunkData, ChunkWritingError> {
-        AnvilChunkData::compress(&nbt, config)
+        let data = AnvilChunkData::compress(&nbt, config)?;
+        let order = std::sync::atomic::Ordering::Relaxed;
+        crate::chunk::io::ENCODED[0].fetch_add(nbt.len() as u64, order);
+        crate::chunk::io::ENCODED[1].fetch_add(data.compressed_data.len() as u64, order);
+        Ok(data)
     }
 
     fn stage_chunk(&mut self, index: usize, chunk: AnvilChunkData) {

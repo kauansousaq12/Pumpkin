@@ -9,6 +9,11 @@ use crate::level::LevelFolder;
 pub mod converter;
 pub mod file_manager;
 pub mod journal;
+/// Measurement only: NBT and compressed bytes encoded since the last read.
+pub static ENCODED: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
 mod pool;
 
 pub(crate) use pool::{init_io_pool, run_cpu, run_io};

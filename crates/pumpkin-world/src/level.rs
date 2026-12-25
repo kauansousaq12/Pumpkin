@@ -29,7 +29,7 @@ use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_util::world_seed::Seed;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -1511,12 +1511,18 @@ impl Level {
         self.wait_for_writes_in_flight().await;
 
         let hook = self.chunk_save_hook();
-        let terrain = terrain
+        let started = std::time::Instant::now();
+        terrain.par_iter().for_each(|(_, chunk)| {
+            if let Some(hook) = &hook {
+                hook.before_chunk_save(chunk, false);
+            }
+        });
+        let block_entities = started.elapsed();
+        let started = std::time::Instant::now();
+        let loaded_count = terrain.len();
+        let terrain: Vec<_> = terrain
             .into_par_iter()
             .filter_map(|(pos, chunk)| {
-                if let Some(hook) = &hook {
-                    hook.before_chunk_save(&chunk, false);
-                }
                 // A queued chunk that is still loaded could change before it is written.
                 if self.chunk_saver.is_queued(pos) {
                     chunk.mark_dirty(true);
@@ -1524,6 +1530,7 @@ impl Level {
                 chunk.take_snapshot().map(|copy| (pos, Arc::new(copy)))
             })
             .collect();
+        let entity_copy = std::time::Instant::now();
         let entities = entities
             .into_par_iter()
             .filter_map(|(pos, chunk)| {
@@ -1533,6 +1540,14 @@ impl Level {
                 chunk.take_snapshot().map(|copy| (pos, Arc::new(copy)))
             })
             .collect();
+        let entities: Vec<_> = entities;
+        tracing::info!("MEDIR entity_copy_us={}", entity_copy.elapsed().as_micros());
+        tracing::info!(
+            "MEDIR world={} loaded={loaded_count} block_entities_us={} copy_us={}",
+            self.level_folder.root_folder.display(),
+            block_entities.as_micros(),
+            started.elapsed().as_micros()
+        );
         (
             self.chunk_saver.stage(&self.level_folder, terrain),
             self.entity_saver.stage(&self.level_folder, entities),

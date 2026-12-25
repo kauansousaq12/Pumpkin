@@ -1339,6 +1339,8 @@ impl World {
         unloading: bool,
     ) {
         let mut groups: FxHashMap<Vector2<i32>, (bool, Vec<NbtCompound>)> = FxHashMap::default();
+        let transforming = Instant::now();
+        let mut transformed = 0u32;
         for entity in entities {
             let base_entity = entity.get_entity();
             if base_entity.is_removed() || is_saved_as_passenger(entity.as_ref()) {
@@ -1351,7 +1353,11 @@ impl World {
                 .or_default()
                 .1
                 .push(nbt);
+            transformed += 1;
         }
+        let transforming = transforming.elapsed();
+        let mut comparing = Duration::ZERO;
+        let mut changed = 0u32;
         for pos in snapshot_chunks {
             groups.entry(pos).or_default().0 = true;
         }
@@ -1378,7 +1384,11 @@ impl World {
             // Unchanged records are already saved or waiting to be. An empty chunk that had
             // records differs, so the entity that left is not loaded again.
             let taken = chunk.taken.swap(false, Ordering::AcqRel);
-            if !replaces || taken || *data != records {
+            let started = Instant::now();
+            let differs = !replaces || taken || *data != records;
+            comparing += started.elapsed();
+            if differs {
+                changed += 1;
                 merge_entity_records(&mut data, replaces, records);
                 chunk.mark_dirty(true);
             }
@@ -1387,6 +1397,13 @@ impl World {
                 chunk.live.store(false, Ordering::Release);
                 self.level.queue_entity_tick_update(pos);
             }
+        }
+        if !unloading {
+            info!(
+                "MEDIR entities={transformed} transform_us={} compare_us={} changed_chunks={changed}",
+                transforming.as_micros(),
+                comparing.as_micros()
+            );
         }
     }
 

@@ -430,6 +430,8 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> ChunkFileManager<R, D> {
     where
         D: PathFromLevelFolder,
     {
+        let held: usize = self.entries().iter().map(|e| e.queues().0.len()).sum();
+        tracing::info!("MEDIR held={held} dirty_loaded={}", chunks.len());
         for (pos, chunk) in chunks {
             let region = region_of(pos);
             let entry = self.entry(region, D::file_path(folder, &R::file_name(region)));
