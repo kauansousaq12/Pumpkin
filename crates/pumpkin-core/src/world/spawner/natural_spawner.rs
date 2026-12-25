@@ -2,6 +2,7 @@ use crate::block::PathComputationType;
 use crate::entity::EntityBase;
 use crate::entity::mob::spawn::{EntitySpawnReason, SpawnRuleLevel, finalize_spawn};
 use crate::entity::r#type::{check_spawn_rules, from_type};
+use crate::plugin::api::events::entity::creature_spawn::{CreatureSpawnEvent, CreatureSpawnReason};
 use crate::world::World;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -820,6 +821,29 @@ pub fn adjust_spawn_position(
     pos
 }
 
+/// Asks plugins about a natural spawn. Without a listener nothing is fired.
+fn natural_spawn_allowed(world: &Arc<World>, entity: &dyn EntityBase) -> bool {
+    let Some(server) = world.server.upgrade() else {
+        return true;
+    };
+    if !server.plugin_manager.has_handlers::<CreatureSpawnEvent>() {
+        return true;
+    }
+    let base = entity.get_entity();
+    let event = CreatureSpawnEvent::new(
+        base.entity_id,
+        base.entity_type.resource_name.to_string(),
+        base.pos.load(),
+        world.clone(),
+        CreatureSpawnReason::Natural,
+        None,
+    );
+    !server
+        .plugin_manager
+        .fire_blocking(&server, event)
+        .cancelled
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn spawn_category_for_position(
     category: &'static MobCategory,
@@ -911,7 +935,7 @@ pub fn spawn_category_for_position(
                             && mob.check_spawn_obstruction(world.as_ref())
                     });
 
-                    if is_valid_for_mob {
+                    if is_valid_for_mob && natural_spawn_allowed(world, entity.as_ref()) {
                         group_data =
                             finalize_spawn(&entity, world, EntitySpawnReason::Natural, group_data);
                         cluster_size += 1;
@@ -1647,5 +1671,107 @@ mod tests {
         assert!(!is_block_dangerous(&EntityType::ZOMBIE, unlit_state));
         assert!(is_block_dangerous(&EntityType::ZOMBIE, lit_state));
         assert!(!is_block_dangerous(&EntityType::BLAZE, lit_state));
+    }
+
+    struct RefuseWest(std::sync::atomic::AtomicUsize);
+
+    impl crate::plugin::EventRwHandler<CreatureSpawnEvent> for RefuseWest {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<crate::server::Server>,
+            event: &'a mut CreatureSpawnEvent,
+        ) -> crate::plugin::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                assert_eq!(event.spawn_reason, "natural");
+                if event.position.x < 0.0 {
+                    self.0.fetch_add(1, Relaxed);
+                    event.cancelled = true;
+                }
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_region_gets_no_natural_spawn() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support;
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_world::chunk::format::LightContainer;
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let floor = world.min_y + 1;
+        let chunks: Vec<Vector2<i32>> = (-4..=4)
+            .flat_map(|x| (-2..=2).map(move |z| Vector2::new(x, z)))
+            .collect();
+        for &pos in &chunks {
+            let chunk = pumpkin_world::chunk::ChunkData::empty_sync(pos.x, pos.y);
+            for biomes in chunk
+                .section
+                .biome_sections
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter_mut()
+            {
+                for cell in 0..64 {
+                    biomes.set(cell % 4, cell / 4 % 4, cell / 16, Biome::PLAINS.id);
+                }
+            }
+            for x in 0..16 {
+                for z in 0..16 {
+                    chunk.set_block_absolute_y(x, floor, z, Block::GRASS_BLOCK.default_state.id);
+                }
+            }
+            *chunk
+                .light_engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                pumpkin_world::chunk::ChunkLight {
+                    sky_light: vec![LightContainer::Empty(15); 24].into(),
+                    block_light: vec![LightContainer::Empty(0); 24].into(),
+                };
+            chunk.light_populated.store(true, Relaxed);
+            world.level.loaded_chunks.insert(pos, chunk);
+        }
+        *world.active_chunks.write().map_err(|_| "active chunks")? =
+            Arc::new(chunks.iter().copied().collect());
+        let (player, _stream) = test_support::java_sound_recipient(&server, &world, "Watcher")?;
+        player
+            .get_entity()
+            .set_pos(Vector3::new(0.5, f64::from(floor + 1), 0.5));
+        let handler = Arc::new(RefuseWest(std::sync::atomic::AtomicUsize::new(0)));
+        server.plugin_manager.register_blocking(
+            Arc::clone(&handler),
+            crate::plugin::EventPriority::Normal,
+            None,
+        );
+
+        for _ in 0..2000 {
+            // West first, so the cap is never already full when it rolls.
+            for x in [-40, 40] {
+                let state = SpawnState::new(289, &world.entities, &world);
+                let pos = BlockPos::new(x, floor + 1, 8);
+                spawn_category_for_position(
+                    &MobCategory::CREATURE,
+                    &world,
+                    pos,
+                    &pos.chunk_position(),
+                    &state,
+                    false,
+                );
+            }
+        }
+
+        let spawned: Vec<f64> = world
+            .entities
+            .load()
+            .iter()
+            .map(|entity| entity.get_entity().pos.load().x)
+            .collect();
+        assert!(handler.0.load(Relaxed) > 0, "the west side was never asked");
+        assert!(!spawned.is_empty(), "nothing spawned in the east");
+        assert!(spawned.iter().all(|&x| x > 0.0), "{spawned:?}");
+        server.shutdown().await;
+        Ok(())
     }
 }
