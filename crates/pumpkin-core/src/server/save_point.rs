@@ -23,6 +23,7 @@ use pumpkin_config::chunk::ChunkConfig;
 use pumpkin_world::{
     chunk::io::journal::{self, Journal, SavedData},
     level::replay_save_point,
+    poi::PoiRegionCopy,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -82,6 +83,8 @@ struct Point {
     worlds: Vec<Arc<crate::world::World>>,
     /// Dragon fights as of the copy, written once the chunks are.
     fights: Vec<(Arc<crate::world::World>, u64, SavedData)>,
+    /// POI regions changed up to the copy, written once the chunks are.
+    pois: Vec<(Arc<crate::world::World>, PoiRegionCopy)>,
     error: Option<String>,
     copied_at: Instant,
     /// `level.dat` as it was at the copy, so the world age never falls behind the chunks.
@@ -225,6 +228,30 @@ fn write_journal(folder: &Path, journal: &Journal) -> Result<(), String> {
         started.elapsed().saturating_sub(compressing)
     );
     Ok(())
+}
+
+/// Writes the POI copies of a point whose chunks are on disk. A failure here does not fail
+/// the point, loading a chunk rescans its POIs. The others wait for the next point.
+async fn write_pois(pois: Vec<(Arc<crate::world::World>, PoiRegionCopy)>, applied: bool) {
+    if pois.is_empty() {
+        return;
+    }
+    let writing = tokio::task::spawn_blocking(move || {
+        for (world, mut poi) in pois {
+            if applied {
+                let Err(err) = poi.write() else { continue };
+                error!("Failed to save POI: {err}");
+            }
+            world
+                .portal_poi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .restore_dirty(&poi);
+        }
+    });
+    if let Err(err) = writing.await {
+        error!("Failed to join the POI write: {err}");
+    }
 }
 
 /// Writes the regions and saved data files from the journal, then the marker, and drops the
@@ -473,11 +500,20 @@ impl SavePoints {
             nonce,
             worlds: Vec::new(),
             fights: Vec::new(),
+            pois: Vec::new(),
             error: None,
             copied_at: started,
             level: server.world_info_snapshot(),
         };
         for world in server.worlds.load().iter() {
+            let pois = world
+                .portal_poi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take_dirty();
+            point
+                .pois
+                .extend(pois.into_iter().map(|poi| (world.clone(), poi)));
             match world.copy_for_save_point().await {
                 Ok((terrain, chunks, took)) => {
                     match world.dragon_fight_for_save_point() {
@@ -511,6 +547,7 @@ impl SavePoints {
             nonce,
             worlds,
             fights,
+            pois,
             mut error,
             copied_at,
             level,
@@ -567,15 +604,18 @@ impl SavePoints {
         }
         // The point counts from here: a failure to apply is finished on the next start, and
         // the next point writes these chunks again.
+        let mut applied = false;
         if error.is_none() {
             if let Err(err) = apply(server, &worlds, journal).await {
                 error!("Save point {number} is journaled but not applied yet: {err}");
             } else {
+                applied = true;
                 for (world, revision) in fights {
                     world.dragon_fight_saved(revision);
                 }
             }
         }
+        write_pois(pois, applied).await;
         if let Some(err) = &error {
             error!("Save point {number} failed: {err}");
         } else {
