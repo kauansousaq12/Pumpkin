@@ -494,6 +494,7 @@ impl SavePoints {
             .await;
         let handlers = started.elapsed();
         let mut entities = Duration::ZERO;
+        let mut poi_copy = Duration::ZERO;
         let (mut terrain_chunks, mut entity_chunks) = (0, 0);
         let mut point = Point {
             number,
@@ -506,6 +507,7 @@ impl SavePoints {
             level: server.world_info_snapshot(),
         };
         for world in server.worlds.load().iter() {
+            let copying = Instant::now();
             let pois = world
                 .portal_poi
                 .lock()
@@ -514,6 +516,7 @@ impl SavePoints {
             point
                 .pois
                 .extend(pois.into_iter().map(|poi| (world.clone(), poi)));
+            poi_copy += copying.elapsed();
             match world.copy_for_save_point().await {
                 Ok((terrain, chunks, took)) => {
                     match world.dragon_fight_for_save_point() {
@@ -534,8 +537,9 @@ impl SavePoints {
         let pause = started.elapsed();
         info!(
             "Save point {number}: paused {pause:?} (handlers {handlers:?}, entities {entities:?}, \
-             chunk copy {:?}), {terrain_chunks} block chunks, {entity_chunks} entity chunks",
-            pause.saturating_sub(handlers + entities)
+             POI copy {poi_copy:?}, chunk copy {:?}), {terrain_chunks} block chunks, \
+             {entity_chunks} entity chunks",
+            pause.saturating_sub(handlers + entities + poi_copy)
         );
         point
     }
