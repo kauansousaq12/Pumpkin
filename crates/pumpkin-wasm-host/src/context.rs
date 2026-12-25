@@ -663,6 +663,41 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
         Ok(())
     }
 
+    fn register_save_point_handler(
+        &mut self,
+        context: Resource<WitContext>,
+        started_handler_id: u32,
+        finished_handler_id: u32,
+    ) -> wasmtime::Result<()> {
+        use pumpkin_core::plugin::api::events::server::{
+            save_point_finished::SavePointFinishedEvent, save_point_started::SavePointStartedEvent,
+        };
+        let plugin = self
+            .plugin
+            .as_ref()
+            .ok_or_else(|| wasmtime::Error::msg("Plugin state uninitialized"))?
+            .upgrade()
+            .ok_or_else(|| wasmtime::Error::msg("Plugin has been dropped"))?;
+        let ctx: &Context = self.get(&context)?.as_ref();
+        for (handler_id, name) in [
+            (started_handler_id, SavePointStartedEvent::get_name_static()),
+            (
+                finished_handler_id,
+                SavePointFinishedEvent::get_name_static(),
+            ),
+        ] {
+            let handler: Arc<dyn DynEventHandler> = Arc::new(WasmPluginEventHandler {
+                handler_id,
+                priority: pumpkin_core::plugin::EventPriority::Normal,
+                blocking: true,
+                plugin: Arc::clone(&plugin),
+                source: ctx.get_metadata().name.clone(),
+            });
+            ctx.register_event_dyn(name, &handler);
+        }
+        Ok(())
+    }
+
     fn register_permission(
         &mut self,
         context: Resource<WitContext>,

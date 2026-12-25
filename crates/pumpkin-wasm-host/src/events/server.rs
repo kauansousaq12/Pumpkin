@@ -11,7 +11,9 @@ use crate::{
         MapInitializeEvent as MapInitializeEventData,
         PacketReceivedEvent as PacketReceivedEventData, PacketSentEvent as PacketSentEventData,
         PluginDisableEvent as PluginDisableEventData, PluginEnableEvent as PluginEnableEventData,
-        RawPacket, ServerBroadcastEvent as ServerBroadcastEventData,
+        RawPacket, SavePointFinishedEvent as SavePointFinishedEventData,
+        SavePointStartedEvent as SavePointStartedEventData,
+        ServerBroadcastEvent as ServerBroadcastEventData,
         ServerCommandEvent as ServerCommandEventData, ServerListPingAddress,
         ServerListPingEvent as ServerListPingEventData, ServerLoadEvent as ServerLoadEventData,
         ServerLoadType, ServerTickEndEvent as ServerTickEndEventData,
@@ -32,6 +34,8 @@ use pumpkin_core::plugin::server::{
     },
     plugin_disable::PluginDisableEvent,
     plugin_enable::PluginEnableEvent,
+    save_point_finished::SavePointFinishedEvent,
+    save_point_started::SavePointStartedEvent,
     server_broadcast::ServerBroadcastEvent,
     server_command::ServerCommandEvent,
     server_load::{LoadType, ServerLoadEvent},
@@ -399,6 +403,37 @@ impl ToFromWasmEvent for ServerLoadEvent {
                 ServerLoadType::Reload => LoadType::Reload,
             },
         }
+    }
+}
+
+impl ToFromWasmEvent for SavePointStartedEvent {
+    type Wit = SavePointStartedEventData;
+
+    fn to_wasm_event(&self, _state: &mut PluginHostState) -> Self::Wit {
+        Self::Wit {
+            number: self.number,
+            nonce: self.nonce,
+        }
+    }
+
+    fn from_wasm_event(data: Self::Wit, _state: &mut PluginHostState) -> Self {
+        Self::new(data.number, data.nonce)
+    }
+}
+
+impl ToFromWasmEvent for SavePointFinishedEvent {
+    type Wit = SavePointFinishedEventData;
+
+    fn to_wasm_event(&self, _state: &mut PluginHostState) -> Self::Wit {
+        Self::Wit {
+            number: self.number,
+            nonce: self.nonce,
+            error: self.error.clone(),
+        }
+    }
+
+    fn from_wasm_event(data: Self::Wit, _state: &mut PluginHostState) -> Self {
+        Self::new(data.number, data.nonce, data.error)
     }
 }
 
