@@ -98,7 +98,8 @@ interface java-dialogs {
     record custom-click-action {
         /// A unique identifier for the action (sent back to the server).
         id: string,
-        /// Optional binary data to send with the action.
+        /// Optional data to send with the action, encoded as an unnamed NBT tag. It must be a
+        /// compound when the dialog has inputs.
         payload: option<list<u8>>,
     }
 
@@ -140,7 +141,9 @@ interface java-dialogs {
         %type: dialog-type,
         /// A list of body elements to display in the main area.
         body: list<dialog-body>,
-        /// A list of interactive input controls.
+        /// A list of interactive input controls. Their values are added to the NBT compound
+        /// payload of a custom click as `input_0`, `input_1` and so on, in list order.
+        /// A single option input sends the index of the chosen option as a string.
         inputs: list<dialog-input>,
         /// A list of clickable buttons (for multi-action and other types).
         buttons: list<action-button>,
