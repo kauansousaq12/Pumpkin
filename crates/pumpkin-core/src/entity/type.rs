@@ -1,5 +1,6 @@
 use crate::entity::mob::spawn::{EntitySpawnReason, SpawnRuleLevel};
 use crate::entity::projectile::owner::ProjectileOwner;
+use rand::RngExt;
 use std::sync::Arc;
 
 use pumpkin_data::entity::EntityType;
@@ -615,7 +616,7 @@ pub fn check_spawn_rules(
         if world.world().level_info.load().difficulty == pumpkin_util::Difficulty::Peaceful {
             return false;
         }
-        if rand::random_range(0..20) != 0 {
+        if crate::world::spawner::spawn_rng().random_range(0..20) != 0 {
             return false;
         }
         return mob::MobEntity::check_mob_spawn_rules(entity_type, world, pos, reason);
@@ -736,7 +737,7 @@ pub fn check_spawn_rules(
             && mob::MobEntity::is_bright_enough_to_spawn(world, pos);
     }
     if id == EntityType::OCELOT.id {
-        if rand::random_range(0..3) == 0 {
+        if crate::world::spawner::spawn_rng().random_range(0..3) == 0 {
             return false;
         }
         return mob::MobEntity::check_mob_spawn_rules(entity_type, world, pos, reason);
@@ -834,14 +835,16 @@ pub fn check_spawn_rules(
         let biome = world.get_biome(pos);
         if biome.has_tag(&pumpkin_data::tag::WorldgenBiome::MINECRAFT_MORE_FREQUENT_DROWNED_SPAWNS)
         {
-            return rand::random_range(0..15) == 0 && can_monster_spawn;
+            return crate::world::spawner::spawn_rng().random_range(0..15) == 0
+                && can_monster_spawn;
         }
-        return rand::random_range(0..40) == 0
+        return crate::world::spawner::spawn_rng().random_range(0..40) == 0
             && pos.0.y < world.world().sea_level - 5
             && can_monster_spawn;
     }
     if id == EntityType::GUARDIAN.id || id == EntityType::ELDER_GUARDIAN.id {
-        return (rand::random_range(0..20) == 0 || !world.can_see_sky_from_below_water(pos))
+        return (crate::world::spawner::spawn_rng().random_range(0..20) == 0
+            || !world.can_see_sky_from_below_water(pos))
             && (reason.is_spawner() || water(pos))
             && water(&pos.down());
     }

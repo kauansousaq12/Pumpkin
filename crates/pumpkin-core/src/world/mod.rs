@@ -187,7 +187,7 @@ pub use environment::{EnvironmentAttributes, brightness, sleep_status, time, wea
 pub use pumpkin_data::environment_attribute::{Activity, MoonPhase};
 
 use crate::plugin::api::events::player::player_teleport::TeleportCause;
-use crate::world::natural_spawner::{SpawnState, spawn_for_chunk};
+use crate::world::natural_spawner::{SpawnSnapshot, SpawnState, spawn_for_chunk};
 use crate::world::players::player_touch::{pickup_body, touch_entities};
 use pumpkin_world::chunk::ChunkHeightmapType;
 use uuid::Uuid;
@@ -2511,9 +2511,10 @@ impl World {
         if !spawn_list.is_empty() {
             spawning_chunks.shuffle(&mut rng());
         }
+        let around = SpawnSnapshot::new(self);
         for (pos, chunk) in &spawning_chunks {
             chunk.inhabited_time.fetch_add(1, Relaxed);
-            self.tick_spawning_chunk(*pos, chunk, &spawn_list, &spawn_state);
+            self.tick_spawning_chunk(&around, *pos, chunk, &spawn_list, &spawn_state);
         }
         spawning_chunks.clear();
         *self
@@ -2532,22 +2533,18 @@ impl World {
 
     pub fn tick_spawning_chunk(
         self: &Arc<Self>,
+        around: &SpawnSnapshot,
         chunk_pos: Vector2<i32>,
         chunk: &Arc<ChunkData>,
         spawn_list: &Vec<&'static MobCategory>,
         spawn_state: &Arc<SpawnState>,
     ) {
-        if spawn_list.is_empty()
-            || !self
-                .worldborder
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_chunk(chunk_pos.x, chunk_pos.y)
-        {
+        if spawn_list.is_empty() || !around.contains_chunk(chunk_pos) {
             return;
         }
         spawn_for_chunk(
             self,
+            around,
             chunk_pos,
             chunk,
             spawn_state,
