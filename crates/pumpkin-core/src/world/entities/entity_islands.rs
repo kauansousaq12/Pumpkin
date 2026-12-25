@@ -119,6 +119,12 @@ impl Schedule {
         true
     }
 
+    /// Entity count of the last tick that was allowed to plan islands.
+    #[cfg(test)]
+    pub(in crate::world) const fn planned_entity_count(&self) -> usize {
+        self.entity_count
+    }
+
     pub(in crate::world) const fn record_plan(&mut self, largest_island: usize) -> bool {
         // A dominant island leaves too little parallel work to pay for planning.
         let parallel =
