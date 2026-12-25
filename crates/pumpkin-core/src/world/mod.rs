@@ -219,6 +219,19 @@ fn tick_entity(entity: &dyn EntityBase, server: &Server) {
     entity.tick(entity, server);
 }
 
+/// A rider's gameplay tick happens when its vehicle reaches the passenger tree. A plugin can
+/// mount an entity on a player, and a root player runs in the player phase, so its passenger
+/// still needs a list turn.
+fn ticked_by_vehicle(rider: &crate::entity::Entity) -> bool {
+    rider.get_vehicle().is_some_and(|vehicle| {
+        let vehicle_can_tick_passengers = vehicle.get_player().is_none() || vehicle.is_passenger();
+        let vehicle = vehicle.get_entity();
+        vehicle_can_tick_passengers
+            && !vehicle.is_removed()
+            && vehicle.has_passenger(rider.entity_id)
+    })
+}
+
 fn tick_passengers(vehicle: &dyn EntityBase, ticking: &FxHashSet<i32>, server: &Server) {
     let base = vehicle.get_entity();
     let passengers = base
@@ -1902,7 +1915,6 @@ impl World {
                         && base.entity_type == &EntityType::COMMAND_BLOCK_MINECART)
                     || (info.difficulty == Difficulty::Peaceful
                         && despawns_in_peaceful(entity.as_ref()))
-                    || base.has_vehicle()
             })
         };
         // Discarding a mob can dismount riders and release a leash at a saved position.
@@ -1980,17 +1992,34 @@ impl World {
                 .with_max_len(1)
                 .flat_map_iter(|island| {
                     let mut deferred = Vec::new();
+                    // Only this island's riders tick here. One mounted from another island
+                    // after planning is only positioned.
+                    let mut members = None;
                     for &index in island {
-                        if tickable[index].get_entity().is_removed() {
+                        let entity = tickable[index];
+                        let base = entity.get_entity();
+                        if base.is_removed() {
                             continue;
                         }
                         if should_discard(index) {
                             deferred.push(index);
-                        } else {
-                            #[cfg(debug_assertions)]
-                            entity_islands::enter(&islands, tickable[index].get_entity().entity_id);
-                            set_turn_order(index);
-                            tick_entity(tickable[index].as_ref(), server);
+                            continue;
+                        }
+                        if ticked_by_vehicle(base) {
+                            continue;
+                        }
+                        #[cfg(debug_assertions)]
+                        entity_islands::enter(&islands, base.entity_id);
+                        set_turn_order(index);
+                        tick_entity(entity.as_ref(), server);
+                        if !base.is_removed() && base.has_passengers() {
+                            let members = members.get_or_insert_with(|| {
+                                island
+                                    .iter()
+                                    .map(|&index| tickable[index].get_entity().entity_id)
+                                    .collect()
+                            });
+                            tick_passengers(entity.as_ref(), members, server);
                         }
                     }
                     order::set_entity_order(None);
@@ -2004,13 +2033,6 @@ impl World {
                 discard_peaceful_mob(index);
             }
             order::set_entity_order(None);
-            // Position riders outside the parallel workers, including links established
-            // externally after the tick was planned.
-            tickable.par_iter().for_each(|entity| {
-                if !entity.is_passenger() && entity.get_entity().has_passengers() {
-                    crate::entity::ride_tick_riders(entity.as_ref());
-                }
-            });
         } else {
             let ticking = std::cell::OnceCell::new();
             for (index, entity) in tickable.iter().enumerate() {
@@ -2022,18 +2044,8 @@ impl World {
                     discard_peaceful_mob(index);
                     continue;
                 }
-                // Vanilla still checks despawn at the rider's own slot. Its gameplay
-                // tick happens when its vehicle reaches the passenger tree.
-                if base.get_vehicle().is_some_and(|vehicle| {
-                    // A plugin can mount an entity on a player. A root player runs in
-                    // the player phase, so its passenger still needs a list turn.
-                    let vehicle_can_tick_passengers =
-                        vehicle.get_player().is_none() || vehicle.is_passenger();
-                    let vehicle = vehicle.get_entity();
-                    vehicle_can_tick_passengers
-                        && !vehicle.is_removed()
-                        && vehicle.has_passenger(base.entity_id)
-                }) {
+                // Vanilla still checks despawn at the rider's own slot.
+                if ticked_by_vehicle(base) {
                     continue;
                 }
                 set_turn_order(index);

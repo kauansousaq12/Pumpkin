@@ -609,6 +609,66 @@ async fn passenger_of_a_player_ticks_once_with_or_without_a_root_vehicle()
     Ok(())
 }
 
+#[tokio::test]
+async fn a_mounted_mob_does_not_force_serial_entity_ticks() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::entity::{EntityBase, ai::test_support, r#type::from_type};
+    use pumpkin_data::{dimension::Dimension, entity::EntityType};
+    use pumpkin_util::math::vector3::Vector3;
+    use std::{sync::Arc, sync::atomic::Ordering::Relaxed};
+
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    force_test_chunk(&world);
+    let position = Vector3::new(8.5, 194.0, 8.5);
+    let spawn = |entity_type: &'static EntityType, position| {
+        let entity: Arc<dyn EntityBase> = from_type(entity_type, position, &world, Uuid::new_v4());
+        assert!(world.spawn_entity(entity.clone()));
+        entity
+    };
+    let chicken = spawn(&EntityType::CHICKEN, position);
+    let zombie = spawn(&EntityType::ZOMBIE, position);
+    assert!(
+        chicken
+            .get_entity()
+            .add_passenger_forced(chicken.clone(), zombie.clone())
+    );
+    // Enough far apart entities for the tick to plan islands.
+    let mut entities = vec![chicken, zombie];
+    for index in 1..=16 {
+        let chunk = Vector2::new(index * 8, 0);
+        world.level.loaded_chunks.insert(
+            chunk,
+            pumpkin_world::chunk::ChunkData::empty_sync(chunk.x, chunk.y),
+        );
+        world
+            .forced_chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(chunk);
+        let far = Vector3::new(f64::from(index) * 128.0 + 8.5, position.y, position.z);
+        entities.push(spawn(&EntityType::MARKER, far));
+    }
+
+    server.tick();
+
+    assert_eq!(
+        world
+            .island_schedule
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .planned_entity_count(),
+        entities.len(),
+        "a mounted mob must not keep the tick from planning islands"
+    );
+    for entity in &entities {
+        assert_eq!(entity.get_entity().tick_count.load(Relaxed), 1);
+    }
+    server.shutdown().await;
+    Ok(())
+}
+
 fn record(uuid: Option<Uuid>, id: &str) -> NbtCompound {
     let mut nbt = NbtCompound::new();
     nbt.put_string("id", id.to_string());
