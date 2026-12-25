@@ -587,6 +587,7 @@ impl Server {
                 }
                 other => WorldInfoError::DeserializationError(other.to_string()),
             })?;
+            level.hold_writes();
             let world = World::load(
                 level,
                 server.level_info.clone(),
@@ -943,6 +944,7 @@ impl Server {
     ) -> Arc<World> {
         let registry = self.block_registry.clone();
         let weak = Arc::downgrade(self);
+        level.hold_writes();
         let mut world = World::load(level, l_info, dimension, registry, weak);
         world.set_world_key(self.created_world_key(&world));
         if let Some(sibling) = self

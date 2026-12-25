@@ -6,7 +6,7 @@ use super::{EVENT_HANDLERS, ErasedEventHandler, Event};
 use crate::{Context, Server, registry::LocalBoxFuture};
 
 /// Follows the save points of the server.
-pub trait SavePointHandler {
+pub trait SavePointHandler: Send + Sync + 'static {
     /// The world is stopped: read here what has to match the chunks on disk. No tick runs and
     /// no packet is handled until this returns and the chunks are copied.
     fn started(&self, server: Server, number: u64, nonce: u64) -> impl Future<Output = ()>;
@@ -50,7 +50,7 @@ impl Context {
     /// Registers `handler` for the start and the end of every save point.
     pub fn on_save_point<H>(&self, handler: H)
     where
-        H: SavePointHandler + Send + Sync + 'static,
+        H: SavePointHandler,
     {
         let handler = Arc::new(handler);
         let started = EVENT_HANDLERS.register(Arc::new(Started(handler.clone())));

@@ -7039,11 +7039,15 @@ impl World {
     }
 
     /// Copies the entities and dirty chunks of this dimension for a save point. Nothing may
-    /// tick the world meanwhile. Returns what [`Level::commit_save_point`] takes.
-    pub(crate) async fn copy_for_save_point(&self) -> Result<Vec<Vector2<i32>>, String> {
+    /// tick the world meanwhile. Returns how many block and entity chunks the point writes
+    /// and how long the entities took.
+    pub(crate) async fn copy_for_save_point(&self) -> Result<(usize, usize, Duration), String> {
         let _unloads = self.level.hold_unloads();
+        let started = Instant::now();
         self.snapshot_entities(true, &[]).await?;
-        Ok(self.level.copy_for_save_point())
+        let entities = started.elapsed();
+        let (terrain, entity_chunks) = self.level.copy_for_save_point().await;
+        Ok((terrain, entity_chunks, entities))
     }
 
     pub async fn save(&self) -> Result<(), String> {

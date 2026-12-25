@@ -100,6 +100,8 @@ pub struct Level {
     pub(crate) io_lock: crate::chunk_system::IOLock,
     /// A chunk or entity chunk write failed; fails the next save point.
     pub(crate) write_failed: AtomicBool,
+    /// Saves wait in memory for the save point, see [`Self::hold_writes`].
+    holding: AtomicBool,
     pub(crate) loaded_chunk_changes: Arc<SegQueue<LoadedChunkChange>>,
     pub(crate) finishing_veins: Mutex<FxHashSet<Vector2<i32>>>,
     /// How many scheduled tick dispatches are running. Collecting a tick takes it out of its
@@ -456,6 +458,7 @@ impl Level {
             loaded_chunks: Arc::default(),
             io_lock: Arc::default(),
             write_failed: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
             loaded_chunk_changes: Arc::new(SegQueue::new()),
             finishing_veins: Mutex::default(),
             tick_dispatches: Mutex::default(),
@@ -621,6 +624,10 @@ impl Level {
         self.tasks.wait().await;
         self.chunk_system_tasks.wait().await;
 
+        // Nothing moves the world any more, so what is still queued can be written.
+        self.chunk_saver.set_hold(false);
+        self.entity_saver.set_hold(false);
+
         // save all chunks currently in memory
         let chunks_to_write = self
             .loaded_entity_chunks
@@ -763,7 +770,8 @@ impl Level {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if loading.ticket.contains_key(&pos)
                     || saved_chunk.live.load(Ordering::Acquire)
-                    || saved_chunk.is_dirty()
+                    // Held saves stay dirty: the queue already has this very chunk.
+                    || (saved_chunk.is_dirty() && !level.holding.load(Ordering::Acquire))
                 {
                     continue;
                 }
@@ -1383,13 +1391,65 @@ impl Level {
         .unwrap_or(Block::VOID_AIR.default_state.id)
     }
 
-    /// First half of a save point: copies every dirty chunk and queues the copies. Call it
-    /// with the world stopped. It only copies memory; nothing is serialized or written.
+    /// From now on saves only queue in memory and the region files change at save points
+    /// alone, so disk never holds one chunk newer than the rest.
+    pub fn hold_writes(&self) {
+        self.chunk_saver.set_hold(true);
+        self.entity_saver.set_hold(true);
+        self.holding.store(true, Ordering::Release);
+    }
+
+    /// First half of a save point: copies every dirty chunk and seals the copies together
+    /// with the chunks unloaded since the last point. Call it with the world stopped. It only
+    /// copies memory; nothing is serialized or written.
     ///
-    /// Returns the writes already in flight, for [`Self::commit_save_point`].
-    #[must_use]
-    pub fn copy_for_save_point(&self) -> Vec<Vector2<i32>> {
-        let in_flight = self
+    /// Returns how many block and entity chunks the point will write.
+    pub async fn copy_for_save_point(&self) -> (usize, usize) {
+        // Listed before looking at the writes in flight: a chunk leaving in between is in one.
+        let terrain: Vec<_> = self
+            .loaded_chunks
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        let entities: Vec<_> = self
+            .loaded_entity_chunks
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        self.wait_for_writes_in_flight().await;
+
+        let hook = self.chunk_save_hook();
+        let terrain = terrain
+            .into_par_iter()
+            .filter_map(|(pos, chunk)| {
+                if let Some(hook) = &hook {
+                    hook.before_chunk_save(&chunk, false);
+                }
+                // A queued chunk that is still loaded could change before it is written.
+                if self.chunk_saver.is_queued(pos) {
+                    chunk.mark_dirty(true);
+                }
+                chunk.take_snapshot().map(|copy| (pos, Arc::new(copy)))
+            })
+            .collect();
+        let entities = entities
+            .into_par_iter()
+            .filter_map(|(pos, chunk)| {
+                if self.entity_saver.is_queued(pos) {
+                    chunk.mark_dirty(true);
+                }
+                chunk.take_snapshot().map(|copy| (pos, Arc::new(copy)))
+            })
+            .collect();
+        (
+            self.chunk_saver.stage(&self.level_folder, terrain),
+            self.entity_saver.stage(&self.level_folder, entities),
+        )
+    }
+
+    /// Waits for the chunk writes already on their way; new ones are not waited for.
+    async fn wait_for_writes_in_flight(&self) {
+        let in_flight: Vec<_> = self
             .io_lock
             .0
             .lock()
@@ -1397,41 +1457,6 @@ impl Level {
             .keys()
             .copied()
             .collect();
-        let hook = self.chunk_save_hook();
-        let loaded: Vec<_> = self
-            .loaded_chunks
-            .iter()
-            .map(|entry| (*entry.key(), entry.value().clone()))
-            .collect();
-        let terrain = loaded
-            .into_par_iter()
-            .filter_map(|(pos, chunk)| {
-                if let Some(hook) = &hook {
-                    hook.before_chunk_save(&chunk, false);
-                }
-                chunk.take_snapshot().map(|copy| (pos, Arc::new(copy)))
-            })
-            .collect();
-        self.chunk_saver.stage(&self.level_folder, terrain);
-        let loaded: Vec<_> = self
-            .loaded_entity_chunks
-            .iter()
-            .map(|entry| (*entry.key(), entry.value().clone()))
-            .collect();
-        let entities = loaded
-            .into_par_iter()
-            .filter_map(|(pos, chunk)| chunk.take_snapshot().map(|copy| (pos, Arc::new(copy))))
-            .collect();
-        self.entity_saver.stage(&self.level_folder, entities);
-        in_flight
-    }
-
-    /// Second half: waits for the writes that were in flight at the copy, then writes and
-    /// syncs. On error the copies stay queued for the next save point.
-    pub async fn commit_save_point(
-        &self,
-        in_flight: Vec<Vector2<i32>>,
-    ) -> Result<(), crate::chunk::ChunkWritingError> {
         loop {
             let notified = self.io_lock.1.notified();
             tokio::pin!(notified);
@@ -1445,10 +1470,15 @@ impl Level {
                 in_flight.iter().any(|pos| lock.contains_key(pos))
             };
             if !pending {
-                break;
+                return;
             }
             notified.await;
         }
+    }
+
+    /// Second half: writes and syncs what the copy sealed. On error the chunks stay queued
+    /// for the next save point.
+    pub async fn commit_save_point(&self) -> Result<(), crate::chunk::ChunkWritingError> {
         self.chunk_saver.commit().await?;
         self.entity_saver.commit().await?;
         // A write outside the save point failed since the last one.

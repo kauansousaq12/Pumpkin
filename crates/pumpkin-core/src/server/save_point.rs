@@ -11,7 +11,7 @@ use std::{
 
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tracing::error;
+use tracing::{error, info};
 
 use crate::{
     plugin::api::events::server::{
@@ -47,10 +47,7 @@ pub struct SavePoints {
 struct Point {
     number: u64,
     nonce: u64,
-    worlds: Vec<(
-        Arc<crate::world::World>,
-        Vec<pumpkin_util::math::vector2::Vector2<i32>>,
-    )>,
+    worlds: Vec<Arc<crate::world::World>>,
     error: Option<String>,
     /// `level.dat` as it was at the copy, so the world age never falls behind the chunks.
     level: pumpkin_world::world_info::LevelData,
@@ -186,10 +183,14 @@ impl SavePoints {
         let _stopped = server.save_points.world_gate.write().await;
         // Tells a failed point from a later one that reuses its number after a restart.
         let nonce = rand::random();
+        let started = Instant::now();
         server
             .plugin_manager
             .fire(server, SavePointStartedEvent::new(number, nonce))
             .await;
+        let handlers = started.elapsed();
+        let mut entities = Duration::ZERO;
+        let (mut terrain_chunks, mut entity_chunks) = (0, 0);
         let mut point = Point {
             number,
             nonce,
@@ -199,14 +200,26 @@ impl SavePoints {
         };
         for world in server.worlds.load().iter() {
             match world.copy_for_save_point().await {
-                Ok(in_flight) => point.worlds.push((world.clone(), in_flight)),
+                Ok((terrain, chunks, took)) => {
+                    terrain_chunks += terrain;
+                    entity_chunks += chunks;
+                    entities += took;
+                    point.worlds.push(world.clone());
+                }
                 Err(err) => point.error = Some(err),
             }
         }
+        let pause = started.elapsed();
+        info!(
+            "Save point {number}: paused {pause:?} (handlers {handlers:?}, entities {entities:?}, \
+             chunk copy {:?}), {terrain_chunks} block chunks, {entity_chunks} entity chunks",
+            pause.saturating_sub(handlers + entities)
+        );
         point
     }
 
     async fn write(server: &Arc<Server>, point: Point) {
+        let started = Instant::now();
         let Point {
             number,
             nonce,
@@ -214,8 +227,8 @@ impl SavePoints {
             mut error,
             level,
         } = point;
-        for (world, in_flight) in worlds {
-            if let Err(err) = world.level.commit_save_point(in_flight).await {
+        for world in worlds {
+            if let Err(err) = world.level.commit_save_point().await {
                 error = Some(err.to_string());
             }
         }
@@ -247,6 +260,7 @@ impl SavePoints {
             error!("Save point {number} failed: {err}");
         } else {
             server.save_points.state().written = (number, nonce);
+            info!("Save point {number} on disk after {:?}", started.elapsed());
         }
         server
             .plugin_manager
