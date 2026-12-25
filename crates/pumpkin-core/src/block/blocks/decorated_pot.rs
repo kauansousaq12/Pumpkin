@@ -202,8 +202,11 @@ impl BlockBehaviour for DecoratedPotBlock {
                 props.to_state_id(args.block),
                 BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
             );
-            args.world
-                .break_block(args.position, None, BlockFlags::NOTIFY_ALL);
+            args.world.break_block_by(
+                args.position,
+                BlockFlags::NOTIFY_ALL,
+                args.projectile.get_entity().entity_id,
+            );
         }
     }
 

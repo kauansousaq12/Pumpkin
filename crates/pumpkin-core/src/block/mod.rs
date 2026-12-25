@@ -425,6 +425,25 @@ pub struct PlayerPlacedArgs<'a> {
     pub player: &'a Player,
 }
 
+/// Asks plugins whether a mob may change a block by stepping on it.
+/// Players have their own events, so this returns `true` for them.
+pub(crate) fn mob_may_step(world: &World, entity: &dyn EntityBase, position: &BlockPos) -> bool {
+    if entity.get_player().is_some() {
+        return true;
+    }
+    let event = crate::plugin::api::events::entity::entity_interact::EntityInteractEvent::new(
+        entity.get_entity().entity_id,
+        *position,
+    );
+    let Some(server) = world.server.upgrade() else {
+        return true;
+    };
+    !server
+        .plugin_manager
+        .fire_blocking(&server, event)
+        .cancelled
+}
+
 pub struct OnLandedUponArgs<'a> {
     pub world: &'a Arc<World>,
     pub block: &'a Block,

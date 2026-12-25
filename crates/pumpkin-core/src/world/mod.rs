@@ -5339,7 +5339,17 @@ impl World {
         cause: Option<&Arc<Player>>,
         flags: BlockFlags,
     ) -> Option<BlockStateId> {
-        self.break_block_inner(position, cause, flags, None, None, None)
+        self.break_block_inner(position, cause, flags, None, None, None, None)
+    }
+
+    /// `break_block` for an entity whose break is not a player's, so the event names it.
+    pub(crate) fn break_block_by(
+        self: &Arc<Self>,
+        position: &BlockPos,
+        flags: BlockFlags,
+        entity_id: i32,
+    ) -> Option<BlockStateId> {
+        self.break_block_inner(position, None, flags, None, None, None, Some(entity_id))
     }
 
     /// Direct player mining, excluding secondary breaks such as the other half of a door.
@@ -5357,6 +5367,7 @@ impl World {
             None,
             Some(player.as_ref()),
             Some(tool),
+            None,
         )
     }
 
@@ -5372,7 +5383,16 @@ impl World {
         if !self.is_in_build_limit(*position) {
             return None;
         }
-        self.break_block_inner(position, None, flags, Some(expected), breaker, None)
+        let entity_id = breaker.map(|entity| entity.get_entity().entity_id);
+        self.break_block_inner(
+            position,
+            None,
+            flags,
+            Some(expected),
+            breaker,
+            None,
+            entity_id,
+        )
     }
 
     fn reject_protected_break(&self, cause: Option<&Arc<Player>>, position: &BlockPos) -> bool {
@@ -5431,6 +5451,7 @@ impl World {
         expected: Option<BlockStateId>,
         breaker: Option<&dyn EntityBase>,
         mining_tool: Option<&ItemStack>,
+        breaker_entity_id: Option<i32>,
     ) -> Option<BlockStateId> {
         if self.reject_protected_break(cause, position) {
             return None;
@@ -5451,8 +5472,14 @@ impl World {
             None
         };
         let state_id = broken_block_state.id;
-        let experience =
-            self.fire_block_break_event(position, broken_block, state_id, cause, &mut flags)?;
+        let experience = self.fire_block_break_event(
+            position,
+            broken_block,
+            state_id,
+            cause,
+            breaker_entity_id,
+            &mut flags,
+        )?;
         let state = self.player_will_destroy(
             position,
             broken_block,
@@ -5656,6 +5683,7 @@ impl World {
         broken_block: &'static Block,
         state: BlockStateId,
         cause: Option<&Arc<Player>>,
+        breaker_entity_id: Option<i32>,
         flags: &mut BlockFlags,
     ) -> Option<u32> {
         if flags.contains(BlockFlags::SKIP_DROPS)
@@ -5682,6 +5710,7 @@ impl World {
                 }),
             !flags.contains(BlockFlags::SKIP_DROPS),
         );
+        event.breaker_entity_id = breaker_entity_id;
         if let Some(server) = self.server.upgrade() {
             event = server.plugin_manager.fire_blocking(&server, event);
         }

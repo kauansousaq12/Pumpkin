@@ -60,6 +60,7 @@ impl TurtleEggBlock {
         pos: &BlockPos,
         state_id: BlockStateId,
         block: &Block,
+        entity_id: i32,
     ) {
         world.play_sound(
             Sound::EntityTurtleEggBreak,
@@ -70,7 +71,11 @@ impl TurtleEggBlock {
         let props = TurtleEggProperties::from_state_id(state_id);
         if props.eggs <= 1 {
             // Vanilla destroys the last egg without drops.
-            world.break_block(pos, None, BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS);
+            world.break_block_by(
+                pos,
+                BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS,
+                entity_id,
+            );
         } else {
             let mut new_props = props;
             new_props.eggs -= 1;
@@ -88,8 +93,9 @@ impl TurtleEggBlock {
     ) {
         if Self::can_destroy_egg(world, entity)
             && (randomness <= 1 || rand::random::<u32>().is_multiple_of(randomness))
+            && crate::block::mob_may_step(world, entity, pos)
         {
-            Self::decrease_eggs(world, pos, state_id, block);
+            Self::decrease_eggs(world, pos, state_id, block, entity.get_entity().entity_id);
         }
     }
 }

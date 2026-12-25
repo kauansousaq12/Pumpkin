@@ -19,8 +19,11 @@ impl BlockBehaviour for LilyPadBlock {
             .entity_type
             .has_tag(&tag::EntityType::MINECRAFT_BOAT)
         {
-            args.world
-                .break_block(args.position, None, BlockFlags::NOTIFY_ALL);
+            args.world.break_block_by(
+                args.position,
+                BlockFlags::NOTIFY_ALL,
+                args.entity.get_entity().entity_id,
+            );
         }
     }
 

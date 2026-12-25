@@ -97,7 +97,7 @@ impl Goal for EatGrassGoal {
             if block_at_pos.has_tag(&tag::Block::MINECRAFT_EDIBLE_FOR_SHEEP) {
                 if mob_griefing {
                     // Break effects, no drops.
-                    world.break_block(&block_pos, None, BlockFlags::SKIP_DROPS);
+                    world.break_block_by(&block_pos, BlockFlags::SKIP_DROPS, entity.entity_id);
                 }
                 mob.on_eating_grass();
             } else {
@@ -136,5 +136,82 @@ impl Goal for EatGrassGoal {
 
     fn controls(&self) -> Controls {
         self.goal_control
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        entity::{ai::test_support, r#type::from_type},
+        plugin::{
+            BoxFuture, EventPriority, EventRwHandler,
+            api::events::block::block_break::BlockBreakEvent,
+        },
+        server::Server,
+    };
+    use pumpkin_data::{dimension::Dimension, entity::EntityType};
+    use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
+    use pumpkin_world::chunk::ChunkData;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Breakers(Mutex<Vec<Option<i32>>>);
+
+    impl EventRwHandler<BlockBreakEvent> for Breakers {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut BlockBreakEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event.breaker_entity_id);
+            })
+        }
+    }
+
+    /// The sheep's break names it; water's break names nobody.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_break_event_names_the_sheep() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let breakers = Arc::new(Breakers::default());
+        server
+            .plugin_manager
+            .register_blocking(Arc::clone(&breakers), EventPriority::Normal, None);
+        let pos = BlockPos::new(1, 64, 1);
+        let grass = Block::SHORT_GRASS.default_state.id;
+        world.set_block_state(&pos, grass, BlockFlags::empty());
+        let sheep = from_type(
+            &EntityType::SHEEP,
+            Vector3::new(1.5, 64.0, 1.5),
+            &world,
+            uuid::Uuid::new_v4(),
+        );
+        let mob = sheep.get_mob().ok_or("sheep is a mob")?;
+        let mut goal = EatGrassGoal::default();
+        goal.timer = goal.get_tick_count(4) + 1;
+        goal.tick(mob);
+
+        world.set_block_state(&pos, grass, BlockFlags::empty());
+        world.break_block(&pos, None, BlockFlags::NOTIFY_ALL);
+
+        assert_eq!(
+            *breakers
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![Some(sheep.get_entity().entity_id), None]
+        );
+        server.shutdown().await;
+        Ok(())
     }
 }
