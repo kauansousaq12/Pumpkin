@@ -609,6 +609,235 @@ async fn passenger_of_a_player_ticks_once_with_or_without_a_root_vehicle()
     Ok(())
 }
 
+#[tokio::test]
+async fn a_mounted_mob_does_not_force_serial_entity_ticks() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::entity::{EntityBase, ai::test_support, r#type::from_type};
+    use pumpkin_data::{dimension::Dimension, entity::EntityType};
+    use pumpkin_util::math::vector3::Vector3;
+    use std::{sync::Arc, sync::atomic::Ordering::Relaxed};
+
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    force_test_chunk(&world);
+    let position = Vector3::new(8.5, 194.0, 8.5);
+    let spawn = |entity_type: &'static EntityType, position| {
+        let entity: Arc<dyn EntityBase> = from_type(entity_type, position, &world, Uuid::new_v4());
+        assert!(world.spawn_entity(entity.clone()));
+        entity
+    };
+    let chicken = spawn(&EntityType::CHICKEN, position);
+    let zombie = spawn(&EntityType::ZOMBIE, position);
+    assert!(
+        chicken
+            .get_entity()
+            .add_passenger_forced(chicken.clone(), zombie.clone())
+    );
+    // Enough far apart entities for the tick to plan islands.
+    let mut entities = vec![chicken, zombie];
+    for index in 1..=16 {
+        let chunk = Vector2::new(index * 8, 0);
+        world.level.loaded_chunks.insert(
+            chunk,
+            pumpkin_world::chunk::ChunkData::empty_sync(chunk.x, chunk.y),
+        );
+        world
+            .forced_chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(chunk);
+        let far = Vector3::new(f64::from(index) * 128.0 + 8.5, position.y, position.z);
+        entities.push(spawn(&EntityType::MARKER, far));
+    }
+
+    server.tick();
+
+    assert_eq!(
+        world
+            .island_schedule
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .planned_entity_count(),
+        entities.len(),
+        "a mounted mob must not keep the tick from planning islands"
+    );
+    for entity in &entities {
+        assert_eq!(entity.get_entity().tick_count.load(Relaxed), 1);
+    }
+    server.shutdown().await;
+    Ok(())
+}
+
+/// Removes its target, or itself, during its own turn.
+struct Remover(
+    crate::entity::Entity,
+    Option<std::sync::Arc<dyn crate::entity::EntityBase>>,
+);
+
+impl crate::entity::EntityBase for Remover {
+    fn get_entity(&self) -> &crate::entity::Entity {
+        &self.0
+    }
+
+    fn get_living_entity(&self) -> Option<&crate::entity::living::LivingEntity> {
+        None
+    }
+
+    fn cast_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn tick(&self, _caller: &dyn crate::entity::EntityBase, _server: &crate::server::Server) {
+        match &self.1 {
+            Some(target) => target.get_entity().remove(),
+            None => self.0.remove(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Ride {
+    /// Mounted while standing in different chunks.
+    FromAnotherChunk,
+    VehicleRemovesItself,
+    /// The rider's slot comes before whatever removes its vehicle.
+    VehicleRemovedAfterRiderSlot,
+    VehicleRemovedBeforeRiderSlot,
+}
+
+/// Ticks the scenario and returns how often the rider, and a vehicle that stays, ticked.
+/// `serial` adds a minecart, which makes the world tick its entities one by one.
+#[expect(clippy::too_many_lines, reason = "one flat scenario per case")]
+async fn ride(case: Ride, serial: bool) -> Result<Vec<i32>, Box<dyn std::error::Error>> {
+    use crate::entity::{Entity, EntityBase, ai::test_support, r#type::from_type};
+    use pumpkin_data::{dimension::Dimension, entity::EntityType};
+    use pumpkin_util::math::vector3::Vector3;
+    use std::{sync::Arc, sync::atomic::Ordering::Relaxed};
+
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    force_test_chunk(&world);
+    let force = |chunk: Vector2<i32>| {
+        world.level.loaded_chunks.insert(
+            chunk,
+            pumpkin_world::chunk::ChunkData::empty_sync(chunk.x, chunk.y),
+        );
+        world
+            .forced_chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(chunk);
+    };
+    let near = Vector3::new(8.5, 194.0, 8.5);
+    let entity = |entity_type: &'static EntityType, position| -> Arc<dyn EntityBase> {
+        from_type(entity_type, position, &world, Uuid::new_v4())
+    };
+    let remover = |target| -> Arc<dyn EntityBase> {
+        Arc::new(Remover(
+            Entity::new(world.clone(), near, &EntityType::MARKER),
+            target,
+        ))
+    };
+    let spawn = |entity: &Arc<dyn EntityBase>| assert!(world.spawn_entity(entity.clone()));
+    let mount = |vehicle: &Arc<dyn EntityBase>, rider: &Arc<dyn EntityBase>| {
+        assert!(
+            vehicle
+                .get_entity()
+                .add_passenger_forced(vehicle.clone(), rider.clone())
+        );
+    };
+
+    let mut counted = Vec::new();
+    match case {
+        Ride::FromAnotherChunk => {
+            force(Vector2::new(0, 62));
+            let chicken = entity(&EntityType::CHICKEN, near);
+            let zombie = entity(&EntityType::ZOMBIE, Vector3::new(8.5, 194.0, 1000.5));
+            spawn(&chicken);
+            spawn(&zombie);
+            mount(&chicken, &zombie);
+            counted.extend([zombie, chicken]);
+        }
+        Ride::VehicleRemovesItself => {
+            let vehicle = remover(None);
+            let rider = entity(&EntityType::MARKER, near);
+            spawn(&vehicle);
+            spawn(&rider);
+            mount(&vehicle, &rider);
+            counted.push(rider);
+        }
+        Ride::VehicleRemovedAfterRiderSlot | Ride::VehicleRemovedBeforeRiderSlot => {
+            let vehicle = entity(&EntityType::MARKER, near);
+            let rider = entity(&EntityType::MARKER, near);
+            let killer = remover(Some(vehicle.clone()));
+            if matches!(case, Ride::VehicleRemovedAfterRiderSlot) {
+                spawn(&rider);
+                spawn(&killer);
+                spawn(&vehicle);
+            } else {
+                spawn(&killer);
+                spawn(&vehicle);
+                spawn(&rider);
+            }
+            mount(&vehicle, &rider);
+            counted.push(rider);
+        }
+    }
+    // Enough far apart entities for the tick to plan islands.
+    for index in 1..=16 {
+        force(Vector2::new(index * 8, 0));
+        let far = Vector3::new(f64::from(index) * 128.0 + 8.5, near.y, near.z);
+        spawn(&entity(&EntityType::MARKER, far));
+    }
+    if serial {
+        force(Vector2::new(0, -62));
+        spawn(&entity(
+            &EntityType::MINECART,
+            Vector3::new(8.5, 194.0, -990.5),
+        ));
+    }
+
+    for _ in 0..3 {
+        server.tick();
+    }
+
+    let planned = world
+        .island_schedule
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .planned_entity_count();
+    assert_eq!(planned == 0, serial, "{case:?}: planned {planned}");
+    let ticks = counted
+        .iter()
+        .map(|entity| entity.get_entity().tick_count.load(Relaxed))
+        .collect();
+    server.shutdown().await;
+    Ok(ticks)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn riders_tick_in_islands_as_they_do_in_series() -> Result<(), Box<dyn std::error::Error>> {
+    for case in [
+        Ride::FromAnotherChunk,
+        Ride::VehicleRemovesItself,
+        Ride::VehicleRemovedAfterRiderSlot,
+        Ride::VehicleRemovedBeforeRiderSlot,
+    ] {
+        let parallel = ride(case, false).await?;
+        assert_eq!(parallel, ride(case, true).await?, "{case:?}");
+        assert!(
+            parallel.iter().all(|&ticks| ticks <= 3),
+            "{case:?}: {parallel:?}"
+        );
+        if matches!(case, Ride::FromAnotherChunk) {
+            assert_eq!(parallel, [3, 3], "{case:?}");
+        }
+    }
+    Ok(())
+}
+
 fn record(uuid: Option<Uuid>, id: &str) -> NbtCompound {
     let mut nbt = NbtCompound::new();
     nbt.put_string("id", id.to_string());
