@@ -4784,11 +4784,17 @@ impl LivingEntity {
         amount = damage_event.damage;
 
         if let Some(damager) = source.or(cause) {
-            let shooter_uuid = cause
-                .filter(|c| {
-                    source.is_some_and(|s| s.get_entity().entity_id != c.get_entity().entity_id)
-                })
-                .map(|c| c.get_entity().entity_uuid);
+            // TNT and the like are not projectiles: their cause still counts.
+            let shooter_uuid =
+                crate::entity::projectile::owner::shooter_uuid(source).or_else(|| {
+                    cause
+                        .filter(|c| {
+                            source.is_some_and(|s| {
+                                s.get_entity().entity_id != c.get_entity().entity_id
+                            })
+                        })
+                        .map(|c| c.get_entity().entity_uuid)
+                });
             let mut by_entity_event =
                 crate::plugin::api::events::entity::entity_damage_by_entity::EntityDamageByEntityEvent {
                     world: event_world.clone(),

@@ -202,10 +202,12 @@ impl VehicleEntity {
         let attacker_id = source.map(|s| s.get_entity().entity_id);
         let mut damage_event =
             crate::plugin::api::events::vehicle::vehicle_damage::VehicleDamageEvent::new(
+                self.entity.world.load_full(),
                 self.entity.entity_id,
                 amount,
                 attacker_id,
             );
+        damage_event.shooter_uuid = crate::entity::projectile::owner::shooter_uuid(source);
         if let Some(server) = self.entity.world.load().server.upgrade() {
             damage_event = server.plugin_manager.fire_blocking(&server, damage_event);
         }
@@ -217,9 +219,11 @@ impl VehicleEntity {
         let attacker_id = source.map(|s| s.get_entity().entity_id);
         let mut destroy_event =
             crate::plugin::api::events::vehicle::vehicle_destroy::VehicleDestroyEvent::new(
+                self.entity.world.load_full(),
                 self.entity.entity_id,
                 attacker_id,
             );
+        destroy_event.shooter_uuid = crate::entity::projectile::owner::shooter_uuid(source);
         if let Some(server) = self.entity.world.load().server.upgrade() {
             destroy_event = server.plugin_manager.fire_blocking(&server, destroy_event);
         }

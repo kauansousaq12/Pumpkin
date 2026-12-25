@@ -46,6 +46,9 @@ impl ToFromWasmEvent for HangingBreakByEntityEvent {
             target_world,
             entity_id: self.entity.get_entity().entity_id,
             remover_entity_id: self.remover.get_entity().entity_id,
+            shooter_uuid: self.shooter_uuid.as_ref().map(
+                <crate::bindings::pumpkin::plugin::uuid::Uuid as crate::uuid::UuidExt>::to_wit,
+            ),
             cancelled: self.cancelled,
         }
     }

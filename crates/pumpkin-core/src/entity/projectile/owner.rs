@@ -106,6 +106,13 @@ impl EntityReference {
     }
 }
 
+/// Who shot or threw `direct`, for events. `None` if it is not a projectile or has no owner.
+/// The owner does not need to be online or loaded.
+#[must_use]
+pub fn shooter_uuid(direct: Option<&dyn EntityBase>) -> Option<Uuid> {
+    direct?.get_projectile_owner()?.owner.uuid()
+}
+
 /// State every projectile shares: who shot it, whether it has cleared them and whether the
 /// shot was announced.
 #[derive(Default)]
@@ -250,5 +257,161 @@ impl std::ops::Deref for ProjectileOwner {
 
     fn deref(&self) -> &EntityReference {
         &self.owner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        block::{BlockBehaviour, OnProjectileHitArgs, blocks::decorated_pot::DecoratedPotBlock},
+        entity::{
+            ai::test_support, decoration::painting::PaintingEntity, projectile::arrow::ArrowEntity,
+            r#type::from_type, vehicle::boat::BoatEntity,
+        },
+        plugin::{
+            BoxFuture, EventPriority, EventRwHandler,
+            api::events::{
+                block::block_break::BlockBreakEvent,
+                hanging::hanging_break_by_entity::HangingBreakByEntityEvent,
+                vehicle::vehicle_damage::VehicleDamageEvent,
+            },
+        },
+        server::Server,
+    };
+    use pumpkin_data::{Block, damage::DamageType, dimension::Dimension, entity::EntityType};
+    use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
+    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
+    /// Records who shot, and cancels so the same targets serve every arrow.
+    #[derive(Default)]
+    struct Shooters(Mutex<Vec<(&'static str, Option<Uuid>)>>);
+
+    macro_rules! record {
+        ($event:ty, $name:literal) => {
+            impl EventRwHandler<$event> for Shooters {
+                fn handle<'a>(
+                    &'a self,
+                    _server: &'a Arc<Server>,
+                    event: &'a mut $event,
+                ) -> BoxFuture<'a, ()> {
+                    Box::pin(async move {
+                        self.0
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(($name, event.shooter_uuid));
+                        event.cancelled = true;
+                    })
+                }
+            }
+        };
+    }
+    record!(HangingBreakByEntityEvent, "painting");
+    record!(VehicleDamageEvent, "boat");
+    record!(BlockBreakEvent, "pot");
+
+    /// A player, a skeleton and a dispenser shoot a painting, a boat and a decorated pot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_events_name_who_shot() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let shooters = Arc::new(Shooters::default());
+        server
+            .plugin_manager
+            .register_blocking::<HangingBreakByEntityEvent, _>(
+                Arc::clone(&shooters),
+                EventPriority::Normal,
+                None,
+            );
+        server
+            .plugin_manager
+            .register_blocking::<VehicleDamageEvent, _>(
+                Arc::clone(&shooters),
+                EventPriority::Normal,
+                None,
+            );
+        server
+            .plugin_manager
+            .register_blocking::<BlockBreakEvent, _>(
+                Arc::clone(&shooters),
+                EventPriority::Normal,
+                None,
+            );
+
+        let (player, _stream) = test_support::java_sound_recipient(&server, &world, "Archer")?;
+        player
+            .permission_lvl
+            .store(pumpkin_util::permission::PermissionLvl::Four);
+        player.get_entity().set_pos(Vector3::new(1.5, 64.0, 1.5));
+        let skeleton = from_type(
+            &EntityType::SKELETON,
+            Vector3::new(2.5, 64.0, 1.5),
+            &world,
+            Uuid::new_v4(),
+        );
+        world.spawn_entity(skeleton.clone());
+
+        let entity = |kind, x| Entity::new(world.clone(), Vector3::new(x, 64.0, 4.5), kind);
+        let painting: Arc<dyn EntityBase> =
+            Arc::new(PaintingEntity::new(entity(&EntityType::PAINTING, 4.5)));
+        world.spawn_entity(painting.clone());
+        let boat: Arc<dyn EntityBase> =
+            Arc::new(BoatEntity::new(entity(&EntityType::OAK_BOAT, 8.5)));
+        world.spawn_entity(boat.clone());
+        let pot = BlockPos::new(12, 64, 4);
+
+        let shots: [Option<Arc<dyn EntityBase>>; 3] = [
+            Some(player.clone() as Arc<dyn EntityBase>),
+            Some(skeleton.clone()),
+            None,
+        ];
+        for owner in shots {
+            let uuid = owner.as_ref().map(|owner| owner.get_entity().entity_uuid);
+            let arrow: Arc<dyn EntityBase> = Arc::new(ArrowEntity::new(
+                entity(&EntityType::ARROW, 6.5),
+                owner.as_ref().map(|owner| owner.get_entity()),
+            ));
+            world.spawn_entity(arrow.clone());
+            let cause = owner.as_deref().unwrap_or(arrow.as_ref());
+            for target in [&painting, &boat] {
+                target.damage_with_context(
+                    target.as_ref(),
+                    1.0,
+                    DamageType::ARROW,
+                    None,
+                    Some(arrow.as_ref()),
+                    Some(cause),
+                );
+            }
+            world.set_block_state(
+                &pot,
+                Block::DECORATED_POT.default_state.id,
+                BlockFlags::empty(),
+            );
+            let state = world.get_block_state(&pot);
+            DecoratedPotBlock.on_projectile_hit(OnProjectileHitArgs {
+                server: &server,
+                world: &world,
+                block: &Block::DECORATED_POT,
+                state,
+                position: &pot,
+                projectile: arrow.as_ref(),
+                hit_pos: &pot.to_f64(),
+            });
+
+            let seen =
+                std::mem::take(&mut *shooters.0.lock().unwrap_or_else(PoisonError::into_inner));
+            assert_eq!(
+                seen,
+                vec![("painting", uuid), ("boat", uuid), ("pot", uuid)]
+            );
+        }
+        server.shutdown().await;
+        Ok(())
     }
 }
