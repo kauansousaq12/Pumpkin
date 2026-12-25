@@ -1,4 +1,3 @@
-use std::time::{Duration, Instant};
 use crate::block::blocks::beehive::BeehiveBlock;
 use crate::block::blocks::infested::InfestedBlock;
 use crate::block::entities::beacon::BeaconBlockEntity;
@@ -27,6 +26,7 @@ use pumpkin_world::world_info::data_files::{read_forced_chunks, read_raids, read
 use rayon::prelude::*;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, RwLock, Weak};
+use std::time::{Duration, Instant};
 use std::{collections::HashMap, sync::atomic::Ordering};
 use tracing::{debug, error, info, trace, warn};
 

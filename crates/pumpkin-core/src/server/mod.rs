@@ -261,7 +261,10 @@ impl Server {
         );
 
         let world_path = basic_config.get_world_path();
-        let save_points = save_point::SavePoints::new(world_path.clone());
+        let save_points = save_point::SavePoints::new(
+            world_path.clone(),
+            Duration::from_secs(advanced_config.world.save_point_confirm_secs),
+        );
 
         let block_registry = super::block::registry::default_registry();
 

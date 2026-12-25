@@ -201,6 +201,13 @@ interface server {
         /// 5 seconds after the last point, share one.
         request-save-point: func() -> u64;
 
+        /// A plugin that registered a save point handler must answer every point, after its
+        /// own records of it are on disk. The region files are written only after all of
+        /// them answered; `ok: false`, no answer in time (10 seconds by default) or an unload
+        /// fails the point. At shutdown the ticker is stopped, so answer from the started
+        /// handler or a task it spawns, not from a task scheduled by tick.
+        confirm-save-point: func(number: u64, nonce: u64, ok: bool);
+
         /// Number and nonce of the last save point on disk, `(0, 0)` before the first.
         last-save-point: func() -> tuple<u64, u64>;
 

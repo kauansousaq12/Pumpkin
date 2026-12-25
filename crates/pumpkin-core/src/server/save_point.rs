@@ -11,6 +11,7 @@
 //! middle of a write can still leave part of a point on disk.
 
 use std::{
+    collections::BTreeSet,
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -40,12 +41,23 @@ struct State {
     written: (u64, u64),
     writing: bool,
     last_start: Option<Instant>,
+    awaiting: Option<Awaiting>,
+}
+
+/// Plugins the point in progress still needs before it may touch the region files.
+struct Awaiting {
+    number: u64,
+    nonce: u64,
+    plugins: BTreeSet<String>,
+    refused: Option<String>,
 }
 
 pub struct SavePoints {
     folder: PathBuf,
     state: Mutex<State>,
     written_changed: Notify,
+    confirmed: Notify,
+    confirm_timeout: Duration,
     /// Held for writing while a point copies the world.
     world_gate: tokio::sync::RwLock<()>,
     /// Cancelled by the ticker when it exits.
@@ -59,6 +71,21 @@ struct Point {
     error: Option<String>,
     /// `level.dat` as it was at the copy, so the world age never falls behind the chunks.
     level: pumpkin_world::world_info::LevelData,
+}
+
+/// For crash tests: while the file named by `PUMPKIN_TEST_HOLD_SAVE` exists, a point stops
+/// here, with its regions written and its marker not.
+async fn hold_for_crash_test(number: u64) {
+    let Some(path) = std::env::var_os("PUMPKIN_TEST_HOLD_SAVE").map(PathBuf::from) else {
+        return;
+    };
+    if !path.exists() {
+        return;
+    }
+    info!("save point {number}: holding");
+    while path.exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Writes `level.dat` and syncs it.
@@ -103,7 +130,7 @@ fn write_marker(folder: &Path, number: u64, nonce: u64) -> std::io::Result<()> {
 
 impl SavePoints {
     #[must_use]
-    pub fn new(folder: PathBuf) -> Self {
+    pub fn new(folder: PathBuf, confirm_timeout: Duration) -> Self {
         let written = read_marker(&folder);
         Self {
             folder,
@@ -113,8 +140,11 @@ impl SavePoints {
                 written,
                 writing: false,
                 last_start: None,
+                awaiting: None,
             }),
             written_changed: Notify::new(),
+            confirmed: Notify::new(),
+            confirm_timeout,
             world_gate: tokio::sync::RwLock::new(()),
             ticker_stopped: CancellationToken::new(),
         }
@@ -137,6 +167,62 @@ impl SavePoints {
         let mut state = self.state();
         state.requested = true;
         state.next
+    }
+
+    /// A plugin that registered for save points says whether its own records of this point
+    /// are on disk. Late answers to an earlier point are ignored.
+    pub fn confirm(&self, plugin: &str, number: u64, nonce: u64, ok: bool) {
+        let mut state = self.state();
+        let Some(awaiting) = state
+            .awaiting
+            .as_mut()
+            .filter(|awaiting| (awaiting.number, awaiting.nonce) == (number, nonce))
+        else {
+            return;
+        };
+        if awaiting.plugins.remove(plugin) && !ok {
+            awaiting.refused = Some(format!("plugin {plugin} could not save its records"));
+        }
+        drop(state);
+        self.confirmed.notify_waiters();
+    }
+
+    /// Waits until every plugin of the point confirmed. Writing the regions before that could
+    /// leave a new world beside old plugin records.
+    async fn wait_confirmations(server: &Arc<Server>) -> Result<(), String> {
+        let points = &server.save_points;
+        let deadline = Instant::now() + points.confirm_timeout;
+        loop {
+            let notified = points.confirmed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = points.state();
+                let Some(awaiting) = state.awaiting.as_ref() else {
+                    return Ok(());
+                };
+                if let Some(refused) = &awaiting.refused {
+                    return Err(refused.clone());
+                }
+                if awaiting.plugins.is_empty() {
+                    return Ok(());
+                }
+                let loaded = server
+                    .plugin_manager
+                    .handler_sources::<SavePointStartedEvent>();
+                if let Some(gone) = awaiting.plugins.difference(&loaded).next() {
+                    return Err(format!("plugin {gone} was unloaded before confirming"));
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "no confirmation from {:?} in {:?}",
+                        awaiting.plugins, points.confirm_timeout
+                    ));
+                }
+            }
+            // An unload does not notify, so look again now and then.
+            let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
+        }
     }
 
     /// Number and nonce of the last point that is on disk, `(0, 0)` before the first.
@@ -192,6 +278,15 @@ impl SavePoints {
         // Tells a failed point from a later one that reuses its number after a restart.
         let nonce = rand::random();
         let started = Instant::now();
+        let plugins = server
+            .plugin_manager
+            .handler_sources::<SavePointStartedEvent>();
+        server.save_points.state().awaiting = Some(Awaiting {
+            number,
+            nonce,
+            plugins,
+            refused: None,
+        });
         server
             .plugin_manager
             .fire(server, SavePointStartedEvent::new(number, nonce))
@@ -235,10 +330,21 @@ impl SavePoints {
             mut error,
             level,
         } = point;
-        for world in worlds {
-            if let Err(err) = world.level.commit_save_point().await {
-                error = Some(err.to_string());
+        if error.is_none() {
+            error = Self::wait_confirmations(server).await.err();
+        }
+        server.save_points.state().awaiting = None;
+        // A failed point leaves the region files alone: its chunks stay queued and the next
+        // point writes the newest copy of each.
+        if error.is_none() {
+            for world in worlds {
+                if let Err(err) = world.level.commit_save_point().await {
+                    error = Some(err.to_string());
+                }
             }
+        }
+        if error.is_none() {
+            hold_for_crash_test(number).await;
         }
         // The scoreboard is not part of the point; it is saved with it, as with autosave before.
         let overworld =
@@ -282,7 +388,6 @@ impl SavePoints {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
     use crate::{
         entity::ai::test_support,
         plugin::{BoxFuture, EventPriority, EventRwHandler},
@@ -290,6 +395,7 @@ mod tests {
     use pumpkin_nbt::tag::NbtTag;
     use pumpkin_util::math::vector2::Vector2;
     use pumpkin_world::chunk::ChunkData;
+    use std::sync::atomic::Ordering;
 
     const CHILD: &str = "PUMPKIN_SAVE_POINT_CHILD";
     const CHUNK: Vector2<i32> = Vector2::new(0, 0);
@@ -297,11 +403,11 @@ mod tests {
     #[test]
     fn the_marker_survives_a_restart_and_numbers_only_grow() {
         let folder = tempfile::tempdir().unwrap();
-        let points = SavePoints::new(folder.path().to_path_buf());
+        let points = SavePoints::new(folder.path().to_path_buf(), Duration::ZERO);
         assert_eq!(points.last(), (0, 0));
         assert_eq!(points.request(), 1);
         write_marker(folder.path(), 7, 99).unwrap();
-        let points = SavePoints::new(folder.path().to_path_buf());
+        let points = SavePoints::new(folder.path().to_path_buf(), Duration::ZERO);
         assert_eq!(points.last(), (7, 99));
         assert_eq!(points.request(), 8);
     }
@@ -350,6 +456,15 @@ mod tests {
         if stage == "during" {
             std::process::abort();
         }
+        if stage == "committed" {
+            // Every plugin confirmed and the regions are written, but not the marker.
+            server.worlds.load()[0]
+                .level
+                .commit_save_point()
+                .await
+                .unwrap();
+            std::process::abort();
+        }
         note(&chunk, "three");
         // Unloaded after the copy: it waits for the next point.
         unload(&server, chunk).await;
@@ -370,6 +485,8 @@ mod tests {
             ("unload", 1, "one"),
             ("during", 1, "one"),
             ("after", 2, "two"),
+            // Not solved yet: a crash here leaves the regions ahead of the marker.
+            ("committed", 1, "two"),
         ] {
             let folder = tempfile::tempdir().unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -382,7 +499,11 @@ mod tests {
                 .unwrap();
             // An assert in the child also fails it, with the test harness exit code.
             assert!(!status.success(), "{stage}: the child must die");
-            assert_ne!(status.code(), Some(101), "{stage}: the child failed a check");
+            assert_ne!(
+                status.code(),
+                Some(101),
+                "{stage}: the child failed a check"
+            );
             assert_eq!(read_marker(folder.path()).0, number, "{stage}");
 
             let server = test_support::server(&folder).await.unwrap();
@@ -394,6 +515,99 @@ mod tests {
             assert_eq!(note, Some(NbtTag::String(expected.into())), "{stage}");
             server.shutdown().await;
         }
+    }
+
+    struct Started;
+
+    impl EventRwHandler<SavePointStartedEvent> for Started {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            _event: &'a mut SavePointStartedEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    /// What the plugin does about point 1: `Some(ok)` answers after a while.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn regions_are_written_only_after_every_plugin_confirms() {
+        for answer in [Some(true), Some(false), None] {
+            let folder = tempfile::tempdir().unwrap();
+            let server = test_support::server(&folder).await.unwrap();
+            server
+                .plugin_manager
+                .register_blocking::<SavePointStartedEvent, _>(
+                    Arc::new(Started),
+                    EventPriority::Normal,
+                    Some("fichas".into()),
+                );
+            let chunk = loaded_chunk(&server);
+            note(&chunk, "one");
+            let region = server.worlds.load()[0]
+                .level
+                .level_folder
+                .region_folder
+                .clone();
+            let empty = || std::fs::read_dir(&region).unwrap().next().is_none();
+
+            server.save_points.request();
+            let point = SavePoints::copy(&server).await;
+            let nonce = point.nonce;
+            let writer = server.clone();
+            let writing = tokio::spawn(async move {
+                SavePoints::write(&writer, point).await;
+            });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(empty(), "{answer:?}: written before the answer");
+            assert_eq!(server.save_points.last(), (0, 0));
+            // Another plugin, or another point, changes nothing.
+            server.save_points.confirm("other", 1, nonce, true);
+            server
+                .save_points
+                .confirm("fichas", 1, nonce.wrapping_add(1), true);
+            if let Some(ok) = answer {
+                server.save_points.confirm("fichas", 1, nonce, ok);
+            }
+            // With no answer the point gives up after the default 10 seconds.
+            writing.await.unwrap();
+
+            if answer == Some(true) {
+                assert!(!empty());
+                assert_eq!(server.save_points.last(), (1, nonce));
+            } else {
+                assert!(empty(), "{answer:?}: a failed point wrote");
+                assert_eq!(server.save_points.last(), (0, 0));
+                // The next point carries the chunk the failed one kept.
+                server.save_points.request();
+                let point = SavePoints::copy(&server).await;
+                server.save_points.confirm("fichas", 2, point.nonce, true);
+                SavePoints::write(&server, point).await;
+                assert!(!empty());
+                assert_eq!(server.save_points.last().0, 2);
+            }
+            server.plugin_manager.unregister_handlers("fichas");
+            server.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugin_unloaded_before_confirming_fails_the_point() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = test_support::server(&folder).await.unwrap();
+        server
+            .plugin_manager
+            .register_blocking::<SavePointStartedEvent, _>(
+                Arc::new(Started),
+                EventPriority::Normal,
+                Some("fichas".into()),
+            );
+        server.save_points.request();
+        let point = SavePoints::copy(&server).await;
+        server.plugin_manager.unregister_handlers("fichas");
+        SavePoints::write(&server, point).await;
+        assert_eq!(server.save_points.last(), (0, 0));
+        server.shutdown().await;
     }
 
     struct Finished(Arc<Mutex<Vec<(u64, bool)>>>);

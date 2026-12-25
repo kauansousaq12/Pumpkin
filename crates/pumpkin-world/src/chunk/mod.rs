@@ -268,9 +268,7 @@ impl ChunkData {
                     self.section.randomly_ticking_mask.load(),
                 ),
                 biome_sections: RwLock::new(read(&self.section.biome_sections).clone()),
-                block_biome_sections: RwLock::new(
-                    read(&self.section.block_biome_sections).clone(),
-                ),
+                block_biome_sections: RwLock::new(read(&self.section.block_biome_sections).clone()),
                 min_y: self.section.min_y,
             },
             heightmap: std::sync::Mutex::new(lock(&self.heightmap).clone()),

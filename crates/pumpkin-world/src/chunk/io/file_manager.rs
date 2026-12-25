@@ -825,11 +825,7 @@ impl<D: SingleChunkDataSerializer + PathFromLevelFolder> LevelFileIO<D> {
         }
     }
 
-    pub(crate) fn stage(
-        &self,
-        folder: &LevelFolder,
-        chunks: Vec<(Vector2<i32>, Arc<D>)>,
-    ) -> usize {
+    pub(crate) fn stage(&self, folder: &LevelFolder, chunks: Vec<(Vector2<i32>, Arc<D>)>) -> usize {
         match self {
             Self::Linear(io) => io.stage(folder, chunks),
             Self::Anvil(io) => io.stage(folder, chunks),

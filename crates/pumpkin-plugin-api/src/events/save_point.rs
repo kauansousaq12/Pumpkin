@@ -7,6 +7,8 @@ use crate::{Context, Server, registry::LocalBoxFuture};
 
 /// Follows the save points of the server.
 pub trait SavePointHandler: Send + Sync + 'static {
+    /// Every point must be answered with `Server::confirm_save_point`, or it fails.
+    ///
     /// The world is stopped: read here what has to match the chunks on disk. No tick runs and
     /// no packet is handled until this returns and the chunks are copied.
     fn started(&self, server: Server, number: u64, nonce: u64) -> impl Future<Output = ()>;
