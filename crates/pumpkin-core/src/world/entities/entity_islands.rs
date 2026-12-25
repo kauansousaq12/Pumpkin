@@ -1331,22 +1331,29 @@ mod tests {
         assert!(guard.wants_islands());
     }
 
-    /// Without counting refusals, a world over budget plans every probe interval for ever:
-    /// 150 attempts in these ticks.
+    /// Without counting refusals, a world over budget plans for ever. A changing entity count,
+    /// the normal case with spawning, cancels the probe interval, so it plans every tick.
     #[test]
     fn a_plan_always_over_budget_is_only_tried_while_timing() {
-        let mut schedule = super::Schedule::default();
-        let mut attempts = 0;
-        for _ in 0..3000 {
-            let planned = schedule.should_plan(2000);
-            if planned {
-                attempts += 1;
-                schedule.record_plan(2000);
-                schedule.cost.refused_over_budget();
+        let attempts = |count: fn(usize) -> usize| {
+            let mut schedule = super::Schedule::default();
+            let mut attempts = 0;
+            for tick in 0..3000 {
+                let planned = schedule.should_plan(count(tick));
+                if planned {
+                    attempts += 1;
+                    schedule.record_plan(count(tick));
+                    schedule.cost.refused_over_budget();
+                }
+                schedule.cost.record(false, if planned { 13 } else { 10 });
             }
-            schedule.cost.record(false, if planned { 13 } else { 10 });
-        }
-        assert_eq!(attempts, 2 * super::COST_PROBE_TICKS);
+            attempts
+        };
+        assert_eq!(attempts(|_| 2000), 2 * super::COST_PROBE_TICKS);
+        assert_eq!(
+            attempts(|tick| 2000 + tick % 2),
+            3 * super::COST_PROBE_TICKS
+        );
     }
 
     #[test]
