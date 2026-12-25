@@ -1477,6 +1477,12 @@ impl Level {
         self.entity_saver.set_hold(true);
     }
 
+    /// Whether the region files change at save points alone.
+    #[must_use]
+    pub fn writes_held(&self) -> bool {
+        self.chunk_saver.is_held()
+    }
+
     /// The last save point failed: what is queued is never written, not even on shutdown.
     pub fn abandon_queued_writes(&self) {
         self.abandoned.store(true, Ordering::Release);

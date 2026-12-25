@@ -19,6 +19,7 @@ use std::{
 };
 
 use pumpkin_config::chunk::ChunkConfig;
+use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_world::{
     chunk::io::journal::{self, Journal},
     level::replay_save_point,
@@ -52,6 +53,7 @@ struct State {
     awaiting: Option<Awaiting>,
     /// When the last point that is on disk was copied; the server start before the first.
     written_at: Instant,
+    warned_player_data: bool,
 }
 
 /// Plugins the point in progress still needs before it may touch the region files.
@@ -78,6 +80,8 @@ struct Point {
     number: u64,
     nonce: u64,
     worlds: Vec<Arc<crate::world::World>>,
+    /// Dragon fights as of the copy, written once the chunks are.
+    fights: Vec<(Arc<crate::world::World>, u64, NbtCompound)>,
     error: Option<String>,
     copied_at: Instant,
     /// `level.dat` as it was at the copy, so the world age never falls behind the chunks.
@@ -203,6 +207,7 @@ impl SavePoints {
                 last_start: None,
                 awaiting: None,
                 written_at: Instant::now(),
+                warned_player_data: false,
             }),
             written_changed: Notify::new(),
             confirmed: Notify::new(),
@@ -370,6 +375,16 @@ impl SavePoints {
         let plugins = server
             .plugin_manager
             .handler_sources::<SavePointStartedEvent>();
+        if !plugins.is_empty()
+            && server.player_data_storage.is_save_enabled()
+            && !server.get_all_players().is_empty()
+            && !std::mem::replace(&mut server.save_points.state().warned_player_data, true)
+        {
+            warn!(
+                "Vanilla player data is written outside save points and can end up ahead of or \
+                 behind the plugin records. Set save_player_data = false if plugins own it."
+            );
+        }
         server.save_points.state().awaiting = Some(Awaiting {
             number,
             nonce,
@@ -387,6 +402,7 @@ impl SavePoints {
             number,
             nonce,
             worlds: Vec::new(),
+            fights: Vec::new(),
             error: None,
             copied_at: started,
             level: server.world_info_snapshot(),
@@ -394,6 +410,9 @@ impl SavePoints {
         for world in server.worlds.load().iter() {
             match world.copy_for_save_point().await {
                 Ok((terrain, chunks, took)) => {
+                    if let Some((revision, data)) = world.dragon_fight_for_save_point() {
+                        point.fights.push((world.clone(), revision, data));
+                    }
                     terrain_chunks += terrain;
                     entity_chunks += chunks;
                     entities += took;
@@ -417,6 +436,7 @@ impl SavePoints {
             number,
             nonce,
             worlds,
+            fights,
             mut error,
             copied_at,
             level,
@@ -467,10 +487,17 @@ impl SavePoints {
         }
         // The point counts from here: a failure to apply is finished on the next start, and
         // the next point writes these chunks again.
-        if error.is_none()
-            && let Err(err) = apply(server, &worlds, &journal).await
-        {
-            error!("Save point {number} is journaled but not applied yet: {err}");
+        if error.is_none() {
+            if let Err(err) = apply(server, &worlds, &journal).await {
+                error!("Save point {number} is journaled but not applied yet: {err}");
+            } else {
+                // After the chunks: an older fight file is recoverable, a newer one is not.
+                for (world, revision, data) in fights {
+                    if let Err(err) = world.write_dragon_fight(revision, data).await {
+                        error!("Save point {number}: {err}");
+                    }
+                }
+            }
         }
         if let Some(err) = &error {
             error!("Save point {number} failed: {err}");

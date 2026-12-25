@@ -1022,8 +1022,18 @@ impl Server {
 
         // A live unload can be requested from inside an arena callback. Leave
         // the world usable if the final snapshot cannot be taken yet.
+        if !self
+            .plugin_manager
+            .handler_sources::<crate::plugin::server::SavePointStartedEvent>()
+            .is_empty()
+        {
+            warn!(
+                "Unloading world '{name}' writes its chunks outside a save point: they can end \
+                 up ahead of the plugin records"
+            );
+        }
         world_to_unload
-            .save_for_shutdown()
+            .save_for_shutdown(false)
             .await
             .map_err(|err| format!("Cannot unload world '{name}': {err}"))?;
         world_to_unload.close_storage().await;

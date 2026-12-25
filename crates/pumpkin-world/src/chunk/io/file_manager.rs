@@ -909,6 +909,14 @@ impl<D: SingleChunkDataSerializer + PathFromLevelFolder> LevelFileIO<D> {
         }
     }
 
+    pub(crate) fn is_held(&self) -> bool {
+        match self {
+            Self::Linear(io) => io.held(),
+            Self::Anvil(io) => io.held(),
+            Self::Pump(io) => io.held(),
+        }
+    }
+
     pub(crate) fn is_queued(&self, pos: Vector2<i32>) -> bool {
         match self {
             Self::Linear(io) => io.is_queued(pos),
