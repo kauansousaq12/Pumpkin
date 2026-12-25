@@ -150,6 +150,7 @@ impl Goal for BreakDoorGoal {
             let door_pos = self.door_interact_goal.door_pos;
             let mut event =
                 crate::plugin::api::events::entity::entity_break_door::EntityBreakDoorEvent::new(
+                    mob.get_entity().world.load_full(),
                     mob.get_entity().entity_id,
                     door_pos,
                 );

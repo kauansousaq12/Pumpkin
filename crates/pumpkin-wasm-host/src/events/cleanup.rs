@@ -1114,7 +1114,9 @@ impl CleanupEvent for wit_event::EnderDragonChangePhaseEvent {
 }
 
 impl CleanupEvent for wit_event::EntityBreakDoorEvent {
-    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+    fn cleanup_event(&self, state: &mut PluginHostState) {
+        cleanup_world(state, &self.target_world);
+    }
 }
 
 impl CleanupEvent for wit_event::EntityChangeBlockEvent {
@@ -1146,7 +1148,9 @@ impl CleanupEvent for wit_event::EntityExhaustionEvent {
 }
 
 impl CleanupEvent for wit_event::EntityInteractEvent {
-    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+    fn cleanup_event(&self, state: &mut PluginHostState) {
+        cleanup_world(state, &self.target_world);
+    }
 }
 
 impl CleanupEvent for wit_event::EntityKnockbackEvent {

@@ -457,7 +457,7 @@ pub(crate) fn may_trample(world: &World, entity: &dyn EntityBase, position: &Blo
             .fire_blocking(&server, event)
             .cancelled
     } else {
-        let event = EntityInteractEvent::new(id, *position);
+        let event = EntityInteractEvent::new(entity.get_entity().world.load_full(), id, *position);
         !server
             .plugin_manager
             .fire_blocking(&server, event)

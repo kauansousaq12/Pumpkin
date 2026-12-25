@@ -49,6 +49,7 @@ fn mob_damage_blocked(entity: &super::Entity, cause: Option<&dyn EntityBase>) ->
 fn hanging_break_allowed(
     entity: &super::Entity,
     damage_type: DamageType,
+    source: Option<&dyn EntityBase>,
     cause: Option<&dyn EntityBase>,
 ) -> bool {
     let world = entity.world.load_full();
@@ -62,7 +63,8 @@ fn hanging_break_allowed(
     let remover = cause.and_then(|cause| world.get_entity_by_id(cause.get_entity().entity_id));
     match remover {
         Some(remover) => {
-            let event = HangingBreakByEntityEvent::new(hanging, remover);
+            let mut event = HangingBreakByEntityEvent::new(hanging, remover);
+            event.shooter_uuid = crate::entity::projectile::owner::shooter_uuid(source);
             !server
                 .plugin_manager
                 .fire_blocking(&server, event)

@@ -221,6 +221,7 @@ mod tests {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(event.entity_id);
+                assert_eq!(event.world.world_key(), "minecraft:overworld");
                 event.cancelled = self.cancel;
             })
         }
