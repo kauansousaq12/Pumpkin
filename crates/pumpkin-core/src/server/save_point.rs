@@ -499,6 +499,7 @@ mod tests {
         entity::ai::test_support,
         plugin::{BoxFuture, EventPriority, EventRwHandler},
     };
+    use pumpkin_nbt::compound::NbtCompound;
     use pumpkin_nbt::tag::NbtTag;
     use pumpkin_util::math::vector2::Vector2;
     use pumpkin_world::chunk::ChunkData;
@@ -543,6 +544,22 @@ mod tests {
             .get_or_fetch_chunk(CHUNK, |chunk| chunk.get_custom_data("test", "note"))
             .await;
         assert_eq!(loaded, left);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_entity_chunks_whose_records_changed_are_written() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = test_support::server(&folder).await.unwrap();
+        let world = server.worlds.load()[0].clone();
+        let chunk = world.level.get_entity_chunk(CHUNK).await;
+        chunk.live.store(true, Ordering::Release);
+        assert_eq!(world.copy_for_save_point().await.unwrap().1, 0);
+
+        // The record of an entity that has left: the emptied chunk must be written.
+        chunk.data.lock().unwrap().push(NbtCompound::new());
+        assert_eq!(world.copy_for_save_point().await.unwrap().1, 1);
+        assert!(chunk.data.lock().unwrap().is_empty());
+        server.shutdown().await;
     }
 
     /// Saves "one", then dies before, during or after the point that carries "two".

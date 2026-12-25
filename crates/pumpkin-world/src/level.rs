@@ -585,6 +585,7 @@ impl Level {
                     z: pos.y,
                     data: std::sync::Mutex::new(Vec::new()),
                     live: AtomicBool::new(false),
+                    taken: false.into(),
                     dirty: AtomicBool::new(false),
                     read_failed: AtomicBool::new(read_failed),
                 })
@@ -1373,6 +1374,7 @@ impl Level {
                 z: pos.y,
                 data: std::sync::Mutex::new(Vec::new()),
                 live: AtomicBool::new(false),
+                taken: false.into(),
                 dirty: AtomicBool::new(false),
                 read_failed: AtomicBool::new(true),
             })
@@ -1413,6 +1415,7 @@ impl Level {
                             z: pos.y,
                             data: std::sync::Mutex::new(Vec::new()),
                             live: AtomicBool::new(false),
+                            taken: false.into(),
                             dirty: AtomicBool::new(false),
                             read_failed: AtomicBool::new(false),
                         }),
@@ -2220,6 +2223,7 @@ mod tests {
                     z: pos.y,
                     data: std::sync::Mutex::new(Vec::new()),
                     live: AtomicBool::new(false),
+                    taken: false.into(),
                     dirty: AtomicBool::new(false),
                     read_failed: AtomicBool::new(false),
                 })
@@ -2758,6 +2762,7 @@ mod tests {
                 z: 0,
                 data: Mutex::new(Vec::new()),
                 live: AtomicBool::new(false),
+                taken: false.into(),
                 dirty: AtomicBool::new(true),
                 read_failed: AtomicBool::new(false),
             });

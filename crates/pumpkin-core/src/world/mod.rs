@@ -1372,8 +1372,14 @@ impl World {
                 continue;
             }
             // Activation during the snapshot can publish entities absent from this list.
-            merge_entity_records(&mut data, live && was_live, records);
-            chunk.mark_dirty(true);
+            let replaces = live && was_live;
+            // Unchanged records are already saved or waiting to be. An empty chunk that had
+            // records differs, so the entity that left is not loaded again.
+            let taken = chunk.taken.swap(false, Ordering::AcqRel);
+            if !replaces || taken || *data != records {
+                merge_entity_records(&mut data, replaces, records);
+                chunk.mark_dirty(true);
+            }
             if unloading {
                 // The records are now authoritative, even while the chunk stays cached for I/O.
                 chunk.live.store(false, Ordering::Release);
@@ -4056,6 +4062,9 @@ impl World {
         }
 
         let entity_nbts = std::mem::take(&mut *data);
+        if !entity_nbts.is_empty() {
+            chunk.taken.store(true, Ordering::Release);
+        }
         let mut entities = Vec::new();
         for entity_nbt in &entity_nbts {
             let Some(root) = load_entity_from_nbt(entity_nbt, Vector3::default(), self) else {
