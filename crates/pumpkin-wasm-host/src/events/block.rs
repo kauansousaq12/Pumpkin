@@ -135,6 +135,7 @@ impl ToFromWasmEvent for BlockBreakEvent {
         Self::Wit {
             target_world,
             player,
+            breaker_entity_id: self.breaker_entity_id,
             block: to_wasm_block_name(self.block),
             block_pos: to_wasm_block_position(self.block_position),
             exp: self.exp,
@@ -147,6 +148,7 @@ impl ToFromWasmEvent for BlockBreakEvent {
         Self {
             world: consume_world(state, &data.target_world),
             player: data.player.map(|player| consume_player(state, &player)),
+            breaker_entity_id: data.breaker_entity_id,
             block: from_wasm_block_name(&data.block),
             block_position: from_wasm_block_position(data.block_pos),
             exp: data.exp,

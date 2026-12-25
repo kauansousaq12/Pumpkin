@@ -63,8 +63,11 @@ impl BlockBehaviour for ChorusFlowerBlock {
         if may_interact(args.projectile, args.world, args.position)
             && may_break(args.projectile, args.world)
         {
-            args.world
-                .break_block(args.position, None, BlockFlags::NOTIFY_ALL);
+            args.world.break_block_by(
+                args.position,
+                BlockFlags::NOTIFY_ALL,
+                args.projectile.get_entity().entity_id,
+            );
         }
     }
 

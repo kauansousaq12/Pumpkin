@@ -75,7 +75,10 @@ impl BlockBehaviour for FarmlandBlock {
                     |player| !args.world.is_in_spawn_protection(player, &pos),
                 );
                 let dim = entity.entity_dimension.load();
-                if can_trample && dim.width * dim.width * dim.height > 0.512 {
+                if can_trample
+                    && dim.width * dim.width * dim.height > 0.512
+                    && crate::block::mob_may_step(args.world, args.entity, &pos)
+                {
                     args.world.set_block_state(
                         &pos,
                         Block::DIRT.default_state.id,
@@ -181,4 +184,100 @@ fn is_water_nearby(world: &Arc<World>, block_pos: &BlockPos) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        entity::{ai::test_support, r#type::from_type},
+        plugin::{
+            BoxFuture, EventPriority, EventRwHandler,
+            api::events::entity::entity_interact::EntityInteractEvent,
+        },
+        server::Server,
+    };
+    use pumpkin_data::{dimension::Dimension, entity::EntityType};
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+    use std::sync::Mutex;
+
+    struct Trample {
+        cancel: bool,
+        seen: Mutex<Vec<i32>>,
+    }
+
+    impl EventRwHandler<EntityInteractEvent> for Trample {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut EntityInteractEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event.entity_id);
+                event.cancelled = self.cancel;
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mob_tramples_farmland_unless_cancelled() -> Result<(), Box<dyn std::error::Error>> {
+        for (cancel, left) in [(true, &Block::FARMLAND), (false, &Block::DIRT)] {
+            let folder = tempfile::tempdir()?;
+            let server = test_support::server(&folder).await?;
+            let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+            world
+                .level
+                .loaded_chunks
+                .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+            let handler = Arc::new(Trample {
+                cancel,
+                seen: Mutex::default(),
+            });
+            server.plugin_manager.register_blocking(
+                Arc::clone(&handler),
+                EventPriority::Normal,
+                None,
+            );
+            let pos = BlockPos::new(1, 64, 1);
+            world.set_block_state(&pos, Block::FARMLAND.default_state.id, BlockFlags::empty());
+            let cow = from_type(
+                &EntityType::COW,
+                Vector3::new(1.5, 64.9375, 1.5),
+                &world,
+                uuid::Uuid::new_v4(),
+            );
+            let health = |entity: &dyn crate::entity::EntityBase| {
+                entity
+                    .get_living_entity()
+                    .map_or(0.0, |living| living.health.load())
+            };
+            let before = health(cow.as_ref());
+
+            FarmlandBlock.on_landed_upon(OnLandedUponArgs {
+                world: &world,
+                block: &Block::FARMLAND,
+                fall_distance: 10.0,
+                entity: cow.as_ref(),
+            });
+
+            assert_eq!(world.get_block(&pos), left, "cancel={cancel}");
+            assert!(
+                health(cow.as_ref()) < before,
+                "cancel={cancel}: no fall damage"
+            );
+            assert_eq!(
+                *handler
+                    .seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                vec![cow.get_entity().entity_id]
+            );
+            server.shutdown().await;
+        }
+        Ok(())
+    }
 }

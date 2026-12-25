@@ -276,6 +276,7 @@ interface event {
     record block-break-event {
         target-world: %world,
         player: option<player>,
+        breaker-entity-id: option<s32>,
         block: string,
         block-pos: block-pos,
         exp: u32,
