@@ -42,6 +42,10 @@ pub fn create_generic_9x3(
 }
 
 /// Creates the menu of a shulker box, which refuses other shulker boxes.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "same shape as the other menu constructors"
+)]
 pub fn create_shulker_box(
     sync_id: u8,
     player_inventory: &Arc<PlayerInventory>,
