@@ -6530,6 +6530,44 @@ impl World {
         }
     }
 
+    /// Gives a block that lost its block entity an empty one, so it opens again. Saved data
+    /// that fails to load is left alone, and so is an unloaded chunk.
+    pub fn restore_missing_block_entity(&self, position: &BlockPos) {
+        if self.get_block_entity(position).is_some() {
+            return;
+        }
+        let state_id = self.get_block_state_id(position);
+        // Vanilla removes a moving piston without one instead of creating it.
+        if state_id.to_block() == &Block::MOVING_PISTON {
+            return;
+        }
+        let Some(entity) =
+            crate::block::entities::create_block_entity_for_state(state_id, *position)
+        else {
+            return;
+        };
+        let chunk_pos = position.chunk_position();
+        let inserted = self.level.read_chunk_sync(&chunk_pos, |chunk| {
+            // Held over the insert, so two players opening at once get the same entity.
+            let pending = chunk
+                .pending_block_entities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.contains_key(position) {
+                return false;
+            }
+            let mut live = self.block_entities.entry(chunk_pos).or_default();
+            if live.contains_key(position) {
+                return false;
+            }
+            live.insert(*position, entity.clone());
+            true
+        });
+        if inserted == Some(true) {
+            self.add_block_entity(entity);
+        }
+    }
+
     pub fn add_block_entity(&self, block_entity: Arc<dyn BlockEntity>) {
         if let Some(weak) = self.weak_self() {
             // Only live NBT applications resolve sign text. Pending chunk entities
