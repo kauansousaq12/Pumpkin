@@ -7675,6 +7675,19 @@ impl Player {
         }
     }
 
+    /// Resends the whole open screen, for a client that predicted an action the server refused.
+    fn resync_open_screen(&self) {
+        let screen_handler = self
+            .current_screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sync_state();
+    }
+
     pub fn drop_held_item(&self, drop_stack: bool) {
         let mut item_stack = self.inventory().held_item();
 
@@ -7696,6 +7709,7 @@ impl Player {
                 );
             event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
+                self.resync_open_screen();
                 return;
             }
         }
@@ -7728,6 +7742,7 @@ impl Player {
             let mut event = crate::plugin::api::events::player::player_swap_hands::PlayerSwapHandItemsEvent::new(player_arc);
             event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
+                self.resync_open_screen();
                 return;
             }
         }
@@ -8842,15 +8857,7 @@ impl Player {
         }
 
         if self.gamemode.load() == GameMode::Spectator {
-            let screen_handler_arc = self
-                .current_screen_handler
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            screen_handler_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sync_state();
+            self.resync_open_screen();
             return;
         }
 
