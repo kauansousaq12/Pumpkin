@@ -1924,6 +1924,42 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_arena_and_the_fight_reach_disk_only_with_a_save_point()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support::server;
+        use crate::server::save_point::SavePoints;
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_world::{chunk::ChunkData, world_info::data_files::minecraft_data_dir};
+
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.try_create_world_with_seed("arena".into(), Dimension::THE_END, None)?;
+        let fight = world.dragon_fight.as_ref().expect("the End has a fight");
+        fight.lock().unwrap().arena_revision = 1;
+        let chunk = ChunkData::empty_sync(0, 0);
+        chunk.set_custom_data("test", "note", pumpkin_nbt::tag::NbtTag::Int(1));
+        world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+        let file = minecraft_data_dir(&world.level.level_folder.dim_folder).join(SAVE_FILE);
+        let regions = &world.level.level_folder.region_folder;
+        let written = || std::fs::read_dir(regions).map_or(0, Iterator::count);
+
+        world.save_dimension_data(false).await?;
+        assert!(!file.exists());
+        assert_eq!(written(), 0);
+
+        server.save_points.request();
+        SavePoints::run(&server).await;
+        while server.save_points.last().0 == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(file.exists());
+        assert!(written() > 0);
+        assert_eq!(fight.lock().unwrap().arena_revision, 0);
+        server.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn dragon_fight_keeps_failed_save_intact() -> Result<(), Box<dyn std::error::Error>> {
         use crate::entity::ai::test_support::server;
