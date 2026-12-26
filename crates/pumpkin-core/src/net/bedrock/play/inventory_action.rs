@@ -386,7 +386,7 @@ impl BedrockClient {
                         crate::item::record_item_use(player, held.item);
                     }
 
-                    let event = PlayerInteractEvent::new(
+                    let mut event = PlayerInteractEvent::new(
                         player,
                         InteractAction::RightClickAir,
                         &pumpkin_data::Block::AIR,
@@ -394,95 +394,107 @@ impl BedrockClient {
                         None,
                         hand,
                     );
+                    event.from_use_item = true;
 
                     let stack_for_use = held.clone();
-
-                    {
-                        let mut cooldown_active = false;
-                        if let Some(cooldown) = held.get_use_cooldown() {
-                            let group = cooldown
-                                .cooldown_group
-                                .clone()
-                                .unwrap_or_else(|| held.item.registry_key.to_string());
-                            if player.is_on_cooldown(&group) {
-                                cooldown_active = true;
-                            }
-                        }
-
-                        if !cooldown_active {
-                            // Bedrock can repeat click-air while using an item. Do not
-                            // restart its server-side use timer on these timed inputs.
-                            let already_using =
-                                player.living_entity.item_use_time.load(Ordering::Relaxed) > 0
-                                    && player
-                                        .living_entity
-                                        .item_in_use
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .as_ref()
-                                        .is_some_and(|item| {
-                                            item.are_items_and_components_equal(&held)
-                                        });
-                            if !already_using
-                                && held.get_data_component::<ConsumableImpl>().is_some()
-                            {
-                                if held
-                                    .get_data_component::<FoodImpl>()
-                                    .is_none_or(|food| player.can_eat(food.can_always_eat))
-                                {
-                                    player.living_entity.set_active_hand(
-                                        hand,
-                                        held.clone(),
-                                        held.get_max_use_time(),
-                                    );
-                                } else {
-                                    // Correct predicted eating when the server's food
-                                    // level is already full, even if it has not changed.
-                                    self.correct_rejected_food_use(player);
-                                }
-                            }
-                            if let Some(equippable) = held.get_data_component::<EquippableImpl>() {
-                                let should_change = {
-                                    let inventory = player.inventory();
-                                    let equipment_guard = inventory
-                                        .entity_equipment
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let current_equipped = equipment_guard.get(equippable.slot);
-                                    !current_equipped.are_items_and_components_equal(&held)
-                                };
-                                if should_change {
-                                    player.enqueue_equipment_change(equippable.slot, &held);
-
-                                    let inventory = player.inventory();
-                                    let mut equipment_guard = inventory
-                                        .entity_equipment
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let equip_item = equipment_guard
-                                        .equipment
-                                        .entry(equippable.slot.clone())
-                                        .or_insert_with(|| ItemStack::EMPTY.clone());
-                                    if equip_item.is_empty() {
-                                        *equip_item = held.clone();
-                                        held.decrement_unless_creative(player.gamemode.load(), 1);
-                                    } else {
-                                        let old_held = held.clone();
-                                        held = equip_item.clone();
-                                        *equip_item = old_held;
-                                    }
-                                    drop(equipment_guard);
-                                    player.inventory().set_stack_in_hand(hand, held.clone());
-                                }
-                            }
-                        }
-                    }
 
                     send_cancellable_blocking! {{
                         &server;
                         event;
                         'after: {
-                            server.item_registry.on_use(&stack_for_use, player, hand);
+                            // Eats or wears: none of it happens when the event is cancelled,
+                            // or when a handler changed what the hand holds.
+                            if player.still_holds(hand, &stack_for_use) {
+                                {
+                                    let mut cooldown_active = false;
+                                    if let Some(cooldown) = held.get_use_cooldown() {
+                                        let group = cooldown
+                                            .cooldown_group
+                                            .clone()
+                                            .unwrap_or_else(|| held.item.registry_key.to_string());
+                                        if player.is_on_cooldown(&group) {
+                                            cooldown_active = true;
+                                        }
+                                    }
+
+                                    if !cooldown_active {
+                                        // Bedrock can repeat click-air while using an item. Do not
+                                        // restart its server-side use timer on these timed inputs.
+                                        let already_using =
+                                            player.living_entity.item_use_time.load(Ordering::Relaxed) > 0
+                                                && player
+                                                    .living_entity
+                                                    .item_in_use
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                    .as_ref()
+                                                    .is_some_and(|item| {
+                                                        item.are_items_and_components_equal(&held)
+                                                    });
+                                        if !already_using
+                                            && held.get_data_component::<ConsumableImpl>().is_some()
+                                        {
+                                            if held
+                                                .get_data_component::<FoodImpl>()
+                                                .is_none_or(|food| player.can_eat(food.can_always_eat))
+                                            {
+                                                player.living_entity.set_active_hand(
+                                                    hand,
+                                                    held.clone(),
+                                                    held.get_max_use_time(),
+                                                );
+                                            } else {
+                                                // Correct predicted eating when the server's food
+                                                // level is already full, even if it has not changed.
+                                                self.correct_rejected_food_use(player);
+                                            }
+                                        }
+                                        if let Some(equippable) = held.get_data_component::<EquippableImpl>() {
+                                            let should_change = {
+                                                let inventory = player.inventory();
+                                                let equipment_guard = inventory
+                                                    .entity_equipment
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                let current_equipped = equipment_guard.get(equippable.slot);
+                                                !current_equipped.are_items_and_components_equal(&held)
+                                            };
+                                            if should_change {
+                                                player.enqueue_equipment_change(equippable.slot, &held);
+
+                                                let inventory = player.inventory();
+                                                let mut equipment_guard = inventory
+                                                    .entity_equipment
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                let equip_item = equipment_guard
+                                                    .equipment
+                                                    .entry(equippable.slot.clone())
+                                                    .or_insert_with(|| ItemStack::EMPTY.clone());
+                                                if equip_item.is_empty() {
+                                                    *equip_item = held.clone();
+                                                    held.decrement_unless_creative(player.gamemode.load(), 1);
+                                                } else {
+                                                    let old_held = held.clone();
+                                                    held = equip_item.clone();
+                                                    *equip_item = old_held;
+                                                }
+                                                drop(equipment_guard);
+                                                player.inventory().set_stack_in_hand(hand, held.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                server.item_registry.on_use(&stack_for_use, player, hand);
+                            } else {
+                                player.resync_refused_use();
+                            }
+                        }
+                        'cancelled: {
+                            if stack_for_use.get_data_component::<FoodImpl>().is_some() {
+                                self.correct_rejected_food_use(player);
+                            }
+                            player.resync_refused_use();
                         }
                     }}
                 }

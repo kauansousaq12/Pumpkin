@@ -5400,6 +5400,10 @@ interface event {
         hand: hand,
         /// The block that was interacted with.
         block: string,
+        /// `true` only when the event comes from using the item in hand (eating, drawing a bow,
+        /// placing a boat). Then `block` is what the player looks at, and cancelling stops the item,
+        /// not the click on the block. A click on a block is announced apart, with `false`.
+        from-use-item: bool,
         cancelled: bool
     }
 
