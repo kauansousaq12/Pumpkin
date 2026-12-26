@@ -21,12 +21,16 @@ impl JavaClient {
                     return;
                 };
                 let hardcore = server.basic_config.hardcore;
+                let points = server.clone();
                 server.spawn_task(async move {
-                    player_c
-                        .world()
-                        .clone()
-                        .respawn_player(&player_c, false)
-                        .await;
+                    {
+                        let _between = points.save_points.between_points().await;
+                        player_c
+                            .world()
+                            .clone()
+                            .respawn_player(&player_c, false)
+                            .await;
+                    }
                     if hardcore {
                         player_c.set_gamemode(GameMode::Spectator);
                     }

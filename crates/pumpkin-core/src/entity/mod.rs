@@ -4379,7 +4379,7 @@ impl Entity {
                 };
                 player.spawn_task(async move {
                     player_arc
-                        .teleport_world_with_vehicle(destination, cause, None)
+                        .change_world_between_points(destination, cause, None)
                         .await;
                 });
             }
