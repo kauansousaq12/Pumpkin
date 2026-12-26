@@ -1926,10 +1926,6 @@ impl Player {
     /// Teleports the player to another world at a specific position.
     // Off the plugin's store: the move waits on work that the store's own task cannot drive.
     #[api(blocking)]
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "The v0.2 WIT signature takes an owned world handle"
-    )]
     pub fn teleport_world(
         &self,
         world_ref: World,
