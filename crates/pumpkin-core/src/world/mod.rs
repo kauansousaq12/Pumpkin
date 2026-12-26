@@ -1803,11 +1803,9 @@ impl World {
             let info = self.level_info.load();
             tickable.iter().any(|entity| {
                 let base = entity.get_entity();
-                // Rideable minecarts can board entities. Command block minecarts can
-                // mount them or change difficulty during their turn.
-                base.entity_type == &EntityType::MINECART
-                    || (info.game_rules.command_blocks_work
-                        && base.entity_type == &EntityType::COMMAND_BLOCK_MINECART)
+                // Command block minecarts can run any command during their turn.
+                (info.game_rules.command_blocks_work
+                    && base.entity_type == &EntityType::COMMAND_BLOCK_MINECART)
                     || (info.difficulty == Difficulty::Peaceful
                         && despawns_in_peaceful(entity.as_ref()))
             })
