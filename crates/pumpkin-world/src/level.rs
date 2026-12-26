@@ -25,6 +25,7 @@ use crossbeam::queue::SegQueue;
 use dashmap::{DashMap, Entry};
 use pumpkin_config::{chunk::ChunkConfig, lighting::LightingEngineConfig, world::LevelConfig};
 use pumpkin_data::biome::Biome;
+use pumpkin_data::chunk::ChunkStatus;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
@@ -1176,6 +1177,34 @@ impl Level {
         let chunk = self.fetch_chunk(pos).await?;
         self.insert_loaded_chunk(pos, chunk.clone());
         Some(f(&chunk))
+    }
+
+    /// The chunk to look at and nothing else: the loaded one, or the stored one without
+    /// publishing it, so no ticket, no saved ticks and nothing to unload. Never generates:
+    /// `None` for a chunk that is missing, unreadable or only half generated.
+    pub async fn peek_full_chunk(&self, pos: Vector2<i32>) -> Option<SyncChunk> {
+        let chunk = match self.read_chunk_sync(&pos, Arc::clone) {
+            Some(chunk) => chunk,
+            None => {
+                // Asked first: fetching would open a region file that may not exist.
+                if !self
+                    .chunk_saver
+                    .is_chunk_generated(&self.level_folder, pos)
+                    .await
+                {
+                    return None;
+                }
+                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                self.chunk_saver
+                    .fetch_chunks(&self.level_folder, &[pos], tx)
+                    .await;
+                match rx.recv().await {
+                    Some(LoadedData::Loaded(chunk)) => chunk,
+                    _ => return None,
+                }
+            }
+        };
+        (chunk.status == ChunkStatus::Full).then_some(chunk)
     }
 
     /// Adds a loaded chunk and, if it wasn't loaded yet, announces it through
