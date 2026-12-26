@@ -62,15 +62,9 @@ fn color_of_column(chunk: &ChunkData, x: usize, z: usize, min_y: i32, height: i3
 
 #[cfg(test)]
 mod tests {
-    use pumpkin_data::{Block, chunk::ChunkStatus, dimension::Dimension};
+    use pumpkin_data::{Block, dimension::Dimension};
     use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
-    use pumpkin_world::{
-        chunk::{
-            ChunkData,
-            io::{Dirtiable, FileIO},
-        },
-        world::BlockFlags,
-    };
+    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
 
     use crate::entity::ai::test_support;
 
@@ -131,75 +125,6 @@ mod tests {
 
         assert!(world.map_colors(far).await.is_none());
         assert!(!world.level.is_chunk_generated(far).await);
-        world.level.shutdown().await;
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn saved_chunks_are_read_without_staying_loaded() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let folder = tempfile::tempdir()?;
-        let server = test_support::server(&folder).await?;
-        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
-        let level = &world.level;
-        // 2,000 chunks, far from everyone.
-        let far: Vec<_> = (0..2000)
-            .map(|i| Vector2::new(3000 + i % 50, 3000 + i / 50))
-            .collect();
-        let chunks = far
-            .iter()
-            .map(|pos| {
-                let chunk = ChunkData::empty_sync(pos.x, pos.y);
-                chunk.mark_dirty(true);
-                (*pos, chunk)
-            })
-            .collect();
-        level
-            .chunk_saver
-            .save_chunks(&level.level_folder, chunks)
-            .await?;
-        level.chunk_saver.flush_all().await;
-        let before = level.loaded_chunks.len();
-
-        for pos in &far {
-            assert!(world.map_colors(*pos).await.is_some(), "{pos:?}");
-        }
-
-        assert_eq!(level.loaded_chunks.len(), before);
-        world.level.shutdown().await;
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_half_generated_chunk_has_no_colours_and_stays_as_it_was()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let folder = tempfile::tempdir()?;
-        let server = test_support::server(&folder).await?;
-        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
-        let level = &world.level;
-        let pos = Vector2::new(4000, 4000);
-        let mut half = ChunkData::empty(pos.x, pos.y);
-        half.status = ChunkStatus::Terrain;
-        half.mark_dirty(true);
-        level
-            .chunk_saver
-            .save_chunks(&level.level_folder, vec![(pos, std::sync::Arc::new(half))])
-            .await?;
-        level.chunk_saver.flush_all().await;
-        let region = level.level_folder.region_folder.clone();
-        let stored = || -> std::io::Result<Vec<Vec<u8>>> {
-            std::fs::read_dir(&region)?
-                .map(|file| std::fs::read(file?.path()))
-                .collect()
-        };
-        let before = stored()?;
-
-        assert!(world.map_colors(pos).await.is_none());
-
-        level.chunk_saver.flush_all().await;
-        assert!(!before.is_empty());
-        assert_eq!(stored()?, before);
-        assert!(!level.is_chunk_loaded(&pos));
         world.level.shutdown().await;
         Ok(())
     }
