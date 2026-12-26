@@ -106,6 +106,10 @@ impl BeaconScreenHandler {
 }
 
 impl ScreenHandler for BeaconScreenHandler {
+    fn loose_slots(&self) -> Option<(Arc<dyn Inventory>, usize)> {
+        Some((self.behaviour.slots[0].get_inventory().clone(), 1))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
