@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crate::entity::ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag};
 use crate::entity::passive::abstract_horse::player_jump_pending_scale;
 use crate::plugin::api::events::enchantment::{EnchantItemEvent, PrepareItemEnchantEvent};
+use crate::server::save_point::PointGate;
 use crate::world::scoreboard::{BedrockScoreboard, Scoreboard, criteria::ObjectiveCriterion};
 use advancement::PlayerAdvancement;
 use arc_swap::ArcSwap;
@@ -5712,6 +5713,7 @@ impl Player {
             TeleportTransition::absolute(new_world, position, yaw, pitch),
             cause,
             None,
+            PointGate::Try { plugin: None },
         )
         .await
     }
@@ -5730,35 +5732,19 @@ impl Player {
         if let Some(player_arc) = self.world().get_player_by_uuid(self.gameprofile.id) {
             self.spawn_task(async move {
                 player_arc
-                    .change_world_between_points(
+                    .teleport_world_with_vehicle(
                         TeleportTransition::absolute(new_world, position, yaw, pitch),
                         cause,
                         Some(vehicle_id),
+                        PointGate::Wait,
                     )
                     .await;
             });
         }
     }
 
-    /// [`Self::teleport_world_with_vehicle`] for a task of its own. Between the two worlds the
-    /// player is in neither list, so no save point may fall inside.
-    pub(crate) async fn change_world_between_points(
-        self: &Arc<Self>,
-        transition: TeleportTransition,
-        cause: TeleportCause,
-        mount_vehicle_id: Option<i32>,
-    ) -> bool {
-        let server = self.world().server.upgrade();
-        let _between = match &server {
-            Some(server) => Some(server.save_points.between_points().await),
-            None => None,
-        };
-        self.teleport_world_with_vehicle(transition, cause, mount_vehicle_id)
-            .await
-    }
-
-    /// [`Self::teleport_world_with_cause`] for a plugin, which may be calling from a save
-    /// point's own event: it takes the gate only when no point holds or waits for it.
+    /// [`Self::teleport_world_with_cause`] for a plugin, named if a save point leaves its
+    /// move unprotected.
     pub async fn teleport_world_for_plugin(
         self: &Arc<Self>,
         new_world: Arc<World>,
@@ -5766,13 +5752,15 @@ impl Player {
         yaw: Option<f32>,
         pitch: Option<f32>,
         cause: TeleportCause,
+        plugin: Option<&str>,
     ) -> bool {
-        let server = self.world().server.upgrade();
-        let _between = server
-            .as_ref()
-            .and_then(|server| server.save_points.try_between_points());
-        self.teleport_world_with_cause(new_world, position, yaw, pitch, cause)
-            .await
+        self.teleport_world_with_vehicle(
+            TeleportTransition::absolute(new_world, position, yaw, pitch),
+            cause,
+            None,
+            PointGate::Try { plugin },
+        )
+        .await
     }
 
     pub(crate) fn on_inside_end_portal(&self, block: &Block) {
@@ -5877,7 +5865,12 @@ impl Player {
                     );
                 } else {
                     player
-                        .change_world_between_points(transition, TeleportCause::EndPortal, None)
+                        .teleport_world_with_vehicle(
+                            transition,
+                            TeleportCause::EndPortal,
+                            None,
+                            PointGate::Wait,
+                        )
                         .await;
                 }
             }
@@ -5923,6 +5916,7 @@ impl Player {
         transition: TeleportTransition,
         cause: TeleportCause,
         mount_vehicle_id: Option<i32>,
+        gate: PointGate<'_>,
     ) -> bool {
         let TeleportTransition {
             new_world,
@@ -5974,6 +5968,12 @@ impl Player {
                 if !new_world.can_enter_chunk(self, position).await {
                     return false;
                 }
+                // Held only from here to the new world's list: the events and the terrain
+                // above may take long, and a point must not wait for them.
+                let between = server
+                    .save_points
+                    .hold_for_move(gate, &self.gameprofile.name)
+                    .await;
                 // Another transfer may have taken the player out of `current_world`
                 // while the events ran; then this one must leave its links alone.
                 if !Arc::ptr_eq(&self.living_entity.entity.world.load(), &current_world)
@@ -6096,6 +6096,7 @@ impl Player {
                     new_list.push(player.clone());
                     new_list
                 });
+                drop(between);
                 new_world.update_sleeping_player_list();
 
                 if new_world.dimension == pumpkin_data::dimension::Dimension::THE_NETHER {
@@ -7193,14 +7194,11 @@ impl Player {
         self.client.address().to_string()
     }
 
-    pub async fn respawn(self: &Arc<Self>) {
+    pub async fn respawn(self: &Arc<Self>, plugin: Option<&str>) {
         self.reset_mining();
-        // Not waited for: a plugin may ask from inside a save point's event.
-        let server = self.world().server.upgrade();
-        let _between = server
-            .as_ref()
-            .and_then(|server| server.save_points.try_between_points());
-        self.world().respawn_player(self, false).await;
+        self.world()
+            .respawn_player(self, false, PointGate::Try { plugin })
+            .await;
         // The client rebuilt its attribute state on respawn, so send the held
         // weapon modifiers again.
         crate::entity::attributes::send_attribute_updates_for_living(
@@ -9771,10 +9769,11 @@ impl EntityBase for Player {
             // No task on a closed connection, so the player stays where it is.
             self.spawn_task(async move {
                 player_arc
-                    .change_world_between_points(
+                    .teleport_world_with_vehicle(
                         TeleportTransition::absolute(world, position, yaw, pitch),
                         cause,
                         None,
+                        PointGate::Wait,
                     )
                     .await;
             })

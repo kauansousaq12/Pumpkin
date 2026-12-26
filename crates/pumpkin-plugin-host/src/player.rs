@@ -1924,8 +1924,10 @@ impl Player {
     }
 
     /// Teleports the player to another world at a specific position.
+    /// A move to another world asked for while a save point copies the world is not protected by it.
     pub async fn teleport_world(
         &self,
+        ctx: &HostContext<'_>,
         world_ref: World,
         position: Position,
         yaw: Option<f32>,
@@ -1942,13 +1944,14 @@ impl Player {
             Some(yaw),
             Some(pitch),
             TeleportCause::Plugin,
+            ctx.name,
         ))
         .await;
     }
 
     /// Forces the player to respawn.
-    pub async fn respawn(&self) {
-        Box::pin(self.0.respawn()).await;
+    pub async fn respawn(&self, ctx: &HostContext<'_>) {
+        Box::pin(self.0.respawn(ctx.name)).await;
     }
 
     /// Opens a GUI for the player.

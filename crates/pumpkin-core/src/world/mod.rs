@@ -3649,7 +3649,12 @@ impl World {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub async fn respawn_player(self: &Arc<Self>, player: &Arc<Player>, alive: bool) {
+    pub async fn respawn_player(
+        self: &Arc<Self>,
+        player: &Arc<Player>,
+        alive: bool,
+        gate: crate::server::save_point::PointGate<'_>,
+    ) {
         let last_death_location = player
             .last_death_location
             .lock()
@@ -3793,6 +3798,16 @@ impl World {
 
                         // Detach from the old world before publishing into the new one, so no
                         // observer sees the player in a world whose chunk manager doesn't match.
+                        // Held from here to the new list, like a teleport between worlds.
+                        let between = match &server {
+                            Some(server) => {
+                                server
+                                    .save_points
+                                    .hold_for_move(gate, &player.gameprofile.name)
+                                    .await
+                            }
+                            None => None,
+                        };
                         if self.remove_player(player, false).await.is_none() {
                             return;
                         }
@@ -3804,6 +3819,7 @@ impl World {
                             new_list.push(player.clone());
                             new_list
                         });
+                        drop(between);
                         destination.update_sleeping_player_list();
                     }
 

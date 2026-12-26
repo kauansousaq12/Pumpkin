@@ -187,10 +187,11 @@ fn teleport_owner(owner: &Arc<dyn EntityBase>, world: &Arc<World>, teleport_pos:
         let destination = world.clone();
         player.clone().spawn_task(async move {
             if player
-                .change_world_between_points(
+                .teleport_world_with_vehicle(
                     TeleportTransition::absolute(destination, teleport_pos, None, None),
                     TeleportCause::EnderPearl,
                     None,
+                    crate::server::save_point::PointGate::Wait,
                 )
                 .await
             {

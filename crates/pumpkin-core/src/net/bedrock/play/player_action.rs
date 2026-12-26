@@ -231,12 +231,14 @@ impl BedrockClient {
             {
                 let player_c = player.clone();
                 player.spawn_task(async move {
-                    let server = player_c.world().server.upgrade();
-                    let _between = match &server {
-                        Some(server) => Some(server.save_points.between_points().await),
-                        None => None,
-                    };
-                    player_c.world().respawn_player(&player_c, false).await;
+                    player_c
+                        .world()
+                        .respawn_player(
+                            &player_c,
+                            false,
+                            crate::server::save_point::PointGate::Wait,
+                        )
+                        .await;
                 });
             }
             // TODO
