@@ -683,6 +683,11 @@ interface %world {
         /// Asynchronously loads the chunk at the specified coordinates from disk, or generates it if `generate` is true.
         /// Returns `none` if `generate` is false and the chunk has not been generated yet.
         load-chunk: async func(x: s32, z: s32, generate: bool) -> option<chunk>;
+        /// Nine map colour ids of a chunk, three rows of three, west to east and north to south:
+        /// in each part of 5 or 6 blocks a side, the colour seen most often from above. A column
+        /// shows its highest block that has a colour, and 0 when none has. Never generates:
+        /// `none` when the chunk does not exist.
+        map-colors: async func(x: s32, z: s32) -> option<list<u8>>;
         /// Asynchronously loads or generates the chunk at the specified chunk coordinates.
         get-chunk-at-async: async func(x: s32, z: s32) -> chunk;
         /// Deletes an unloaded chunk at the specified chunk coordinates from region storage on disk.
