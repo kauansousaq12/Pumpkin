@@ -589,7 +589,7 @@ mod empty_stack_tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn one_seed_fills_the_composter_once_in_either_hand() -> TestResult {
+    async fn a_stack_that_ran_out_stops_filling_the_composter() -> TestResult {
         for hand in [Hand::Right, Hand::Left] {
             let folder = tempfile::tempdir()?;
             let server = test_support::server(&folder).await?;
@@ -613,7 +613,7 @@ mod empty_stack_tests {
             player.get_entity().set_pos(Vector3::new(40.5, 65.0, 40.5));
             player
                 .inventory
-                .set_stack_in_hand(hand, ItemStack::new(1, &Item::WHEAT_SEEDS));
+                .set_stack_in_hand(hand, ItemStack::new(3, &Item::WHEAT_SEEDS));
             let client = player.client.java().ok_or("expected Java client")?;
             let click = SUseItemOn {
                 hand: VarInt(i32::from(hand.packet_id())),
@@ -625,20 +625,27 @@ mod empty_stack_tests {
                 sequence: VarInt(1),
             };
 
-            client
-                .handle_use_item_on(&player, &click, &server)
-                .map_err(|_| "refused")?;
-            // Vanilla always takes the first layer.
-            let filled = world.get_block_state_id(&pos);
-            assert_ne!(filled, Block::COMPOSTER.default_state.id);
-            for _ in 0..50 {
+            let click_once = || {
                 client
                     .handle_use_item_on(&player, &click, &server)
-                    .map_err(|_| "refused")?;
+                    .map_err(|_| "refused")
+            };
+            // Three uses spend the stack; the button stays held after that.
+            for _ in 0..3 {
+                click_once()?;
+            }
+            assert!(player.inventory.get_stack_in_hand(hand).is_empty());
+            let filled = world.get_block_state_id(&pos);
+            // Vanilla always takes the first layer.
+            assert_ne!(filled, Block::COMPOSTER.default_state.id);
+            for _ in 0..50 {
+                click_once()?;
             }
 
             assert_eq!(world.get_block_state_id(&pos), filled);
             assert!(player.inventory.get_stack_in_hand(hand).is_empty());
+            // No bone meal: nothing was thrown out of the composter.
+            assert!(world.entities.load().is_empty());
             world.level.shutdown().await;
         }
         Ok(())
