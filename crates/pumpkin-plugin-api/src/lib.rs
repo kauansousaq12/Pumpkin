@@ -311,7 +311,12 @@ pub mod runtime {
 
     #[must_use]
     pub fn metadata() -> PluginMetadata {
-        plugin().metadata()
+        let mut metadata = plugin().metadata();
+        // Tells the host which plugin API this was built against; it is not a permission.
+        metadata
+            .permissions
+            .push(concat!("abi:", env!("PUMPKIN_PLUGIN_ABI")).to_string());
+        metadata
     }
 
     pub async fn on_load(context: Context) -> Result<()> {
