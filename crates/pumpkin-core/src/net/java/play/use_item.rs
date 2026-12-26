@@ -629,13 +629,13 @@ mod tests {
         Ok(player)
     }
 
-    fn bedrock_click_air(player: &Arc<crate::entity::player::Player>) {
+    fn bedrock_click_air(player: &Arc<crate::entity::player::Player>) -> Result<(), &'static str> {
         use pumpkin_protocol::bedrock::server::inventory_transaction::{
             HandSlot, SInventoryTransaction, TransactionData, UseItemTransactionData,
         };
 
         let crate::net::ClientPlatform::Bedrock(client) = player.client.as_ref() else {
-            unreachable!("a Bedrock player");
+            return Err("not a Bedrock player");
         };
         client.handle_inventory_action(
             player,
@@ -652,7 +652,8 @@ mod tests {
                     block_face: 1,
                     hot_bar_slot: VarInt(0),
                     hand: HandSlot::Mainhand,
-                    item_in_hand: Default::default(),
+                    item_in_hand:
+                        pumpkin_protocol::bedrock::network_item::NetworkItemDescriptor::default(),
                     player_position: Vector3::new(0.0, 0.0, 0.0),
                     click_position: Vector3::new(0.0, 0.0, 0.0),
                     block_runtime_id: pumpkin_protocol::codec::var_uint::VarUInt(0),
@@ -661,6 +662,7 @@ mod tests {
                 }),
             },
         );
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -680,7 +682,7 @@ mod tests {
                     None,
                 );
 
-                bedrock_click_air(&player);
+                bedrock_click_air(&player)?;
 
                 let name = item.registry_key;
                 let copies = (0..player.inventory.size())
@@ -753,7 +755,7 @@ mod tests {
             None,
         );
 
-        bedrock_click_air(&player);
+        bedrock_click_air(&player)?;
 
         for _ in 0..100 {
             if resent.0.load(std::sync::atomic::Ordering::SeqCst) {

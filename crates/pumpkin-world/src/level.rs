@@ -2697,12 +2697,8 @@ mod tests {
         level.write_chunks(chunks).await;
         level.chunk_saver.flush_all().await;
         // On disk, not queued in memory.
-        assert!(
-            !std::fs::read_dir(&level.level_folder.region_folder)
-                .unwrap()
-                .next()
-                .is_none()
-        );
+        let mut regions = std::fs::read_dir(&level.level_folder.region_folder).unwrap();
+        assert!(regions.next().is_some());
         let before = level.loaded_chunks.len();
 
         for pos in &far {
