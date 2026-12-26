@@ -1925,7 +1925,9 @@ impl Player {
 
     /// Teleports the player to another world at a specific position.
     /// A move to another world asked for while a save point copies the world is not protected by it.
-    pub async fn teleport_world(
+    // Off the plugin's store: the move waits on work that the store's own task cannot drive.
+    #[api(blocking)]
+    pub fn teleport_world(
         &self,
         ctx: &HostContext<'_>,
         world_ref: World,
@@ -1938,20 +1940,20 @@ impl Player {
         let pitch = pitch.unwrap_or(level_info.spawn_pitch);
         drop(level_info);
 
-        Box::pin(self.0.teleport_world_for_plugin(
+        tokio::runtime::Handle::current().block_on(self.0.teleport_world_for_plugin(
             world_ref,
             position.into(),
             Some(yaw),
             Some(pitch),
             TeleportCause::Plugin,
             ctx.name,
-        ))
-        .await;
+        ));
     }
 
     /// Forces the player to respawn.
-    pub async fn respawn(&self, ctx: &HostContext<'_>) {
-        Box::pin(self.0.respawn(ctx.name)).await;
+    #[api(blocking)]
+    pub fn respawn(&self, ctx: &HostContext<'_>) {
+        tokio::runtime::Handle::current().block_on(self.0.respawn(ctx.name));
     }
 
     /// Opens a GUI for the player.
@@ -2249,6 +2251,20 @@ impl Player {
     #[must_use]
     pub fn get_inventory(&self) -> PlayerInventory {
         self.0.clone()
+    }
+
+    /// Everything the player carries, read in one go: the inventory by slot, and what the open
+    /// window holds that goes back to the player when it closes (cursor, crafting grid, anvil,
+    /// enchanting, trading inputs and the like). Chests, furnaces and other blocks that keep
+    /// their items, and result slots, are not in it, but the cursor of those windows (and of
+    /// plugin menus) is, as is the inventory's own cursor. An error while a click is being handled:
+    /// ask again later.
+    pub fn get_carried_items(&self) -> Result<(Vec<Option<ItemStack>>, Vec<ItemStack>), String> {
+        let (inventory, window) = self.0.carried_items()?;
+        Ok((
+            inventory.into_iter().map(snapshot_stack).collect(),
+            window.into_iter().filter_map(snapshot_stack).collect(),
+        ))
     }
 
     /// Returns the player's ender chest inventory handle.

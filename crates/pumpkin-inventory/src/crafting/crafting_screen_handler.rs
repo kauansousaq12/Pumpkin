@@ -1265,6 +1265,13 @@ impl CraftingTableScreenHandler {
 impl RecipeFinderScreenHandler for CraftingTableScreenHandler {}
 
 impl ScreenHandler for CraftingTableScreenHandler {
+    fn loose_slots(&self) -> Option<(Arc<dyn Inventory>, usize)> {
+        Some((
+            self.crafting_inventory.clone(),
+            self.crafting_inventory.size(),
+        ))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -249,7 +249,10 @@ impl PlayerInventory {
             *self_stack = stack.copy_with_count(0);
         }
 
-        let count_left = self_stack.get_max_stack_size() - self_stack.item_count;
+        // Asked of the incoming stack: the slot may still be at count 0, which has no components.
+        let count_left = stack
+            .get_max_stack_size()
+            .saturating_sub(self_stack.item_count);
         let count_min = stack_count.min(count_left);
 
         if count_min != 0 {
@@ -729,6 +732,24 @@ mod tests {
         let off_hand = inv.off_hand_item();
         assert_eq!(off_hand.item.id, Item::ARROW.id);
         assert_eq!(off_hand.item_count, 10);
+    }
+
+    #[test]
+    fn an_empty_slot_takes_a_whole_stack_in_one_call() {
+        for (item, size) in [
+            (&Item::STONE, 64),
+            (&Item::ENDER_PEARL, 16),
+            (&Item::DIAMOND_SWORD, 1),
+        ] {
+            let inv = create_test_inventory();
+            assert_eq!(
+                inv.add_stack_to_slot(0, ItemStack::new(size, item)),
+                0,
+                "{}",
+                item.registry_key
+            );
+            assert_eq!(inv.get_slot(0).item_count, size);
+        }
     }
 
     #[test]

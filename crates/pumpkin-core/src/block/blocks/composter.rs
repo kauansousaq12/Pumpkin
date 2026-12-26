@@ -571,3 +571,106 @@ impl Inventory for ComposterOutputContainer {
         self
     }
 }
+
+#[cfg(test)]
+mod empty_stack_tests {
+    use pumpkin_data::{
+        Block, damage::DamageType, dimension::Dimension, item::Item, item_stack::ItemStack,
+    };
+    use pumpkin_protocol::{VarInt, java::server::play::SUseItemOn};
+    use pumpkin_util::{
+        Hand,
+        math::{position::BlockPos, vector2::Vector2, vector3::Vector3},
+    };
+    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
+    use crate::entity::{EntityBase, ai::test_support};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stack_that_ran_out_stops_filling_the_composter() -> TestResult {
+        for hand in [Hand::Right, Hand::Left] {
+            let folder = tempfile::tempdir()?;
+            let server = test_support::server(&folder).await?;
+            let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+            world
+                .level
+                .loaded_chunks
+                .insert(Vector2::new(2, 2), ChunkData::empty_sync(2, 2));
+            let pos = BlockPos::new(40, 64, 40);
+            world.set_block_state(
+                &pos,
+                Block::COMPOSTER.default_state.id,
+                BlockFlags::NOTIFY_LISTENERS,
+            );
+            let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Seeder")?;
+            player.set_client_loaded(true);
+            // Not in the way of spawn protection.
+            player
+                .permission_lvl
+                .store(pumpkin_util::PermissionLvl::Four);
+            player.get_entity().set_pos(Vector3::new(40.5, 65.0, 40.5));
+            player
+                .inventory
+                .set_stack_in_hand(hand, ItemStack::new(3, &Item::WHEAT_SEEDS));
+            let client = player.client.java().ok_or("expected Java client")?;
+            let click = SUseItemOn {
+                hand: VarInt(i32::from(hand.packet_id())),
+                position: pos,
+                face: VarInt(1),
+                cursor_pos: Vector3::new(0.5, 1.0, 0.5),
+                inside_block: false,
+                is_against_world_border: false,
+                sequence: VarInt(1),
+            };
+
+            let click_once = || {
+                client
+                    .handle_use_item_on(&player, &click, &server)
+                    .map_err(|_| "refused")
+            };
+            // Three uses spend the stack; the button stays held after that.
+            for _ in 0..3 {
+                click_once()?;
+            }
+            assert!(player.inventory.get_stack_in_hand(hand).is_empty());
+            let filled = world.get_block_state_id(&pos);
+            // Vanilla always takes the first layer.
+            assert_ne!(filled, Block::COMPOSTER.default_state.id);
+            for _ in 0..50 {
+                click_once()?;
+            }
+
+            assert_eq!(world.get_block_state_id(&pos), filled);
+            assert!(player.inventory.get_stack_in_hand(hand).is_empty());
+            // No bone meal: nothing was thrown out of the composter.
+            assert!(world.entities.load().is_empty());
+            world.level.shutdown().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_totem_saves_once_in_either_hand() -> TestResult {
+        for hand in [Hand::Right, Hand::Left] {
+            let folder = tempfile::tempdir()?;
+            let server = test_support::server(&folder).await?;
+            let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+            let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Undying")?;
+            player.set_client_loaded(true);
+            player
+                .inventory
+                .set_stack_in_hand(hand, ItemStack::new(1, &Item::TOTEM_OF_UNDYING));
+
+            player.damage(player.as_ref(), 1000.0, DamageType::GENERIC);
+            assert!(player.living_entity.health.load() > 0.0);
+            // More than the last hit, so the invulnerability window does not swallow it.
+            player.damage(player.as_ref(), 5000.0, DamageType::GENERIC);
+
+            assert!(player.living_entity.health.load() <= 0.0);
+            world.level.shutdown().await;
+        }
+        Ok(())
+    }
+}

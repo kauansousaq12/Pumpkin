@@ -840,6 +840,23 @@ mod tests {
     use pumpkin_protocol::java::client::play::CSetBlockDestroyStage as ProtocolCSetBlockDestroyStage;
     use pumpkin_util::math::position::BlockPos;
 
+    /// Moving a player fires events a plugin can block on. Run on the calling plugin's store,
+    /// the move waits for a handler that needs that same store, and the server stops.
+    #[test]
+    fn player_moves_run_off_the_plugin_store() {
+        let glue = include_str!(concat!(env!("OUT_DIR"), "/api_host.rs"));
+        for name in ["teleport_world", "respawn"] {
+            let body = glue
+                .split("async fn ")
+                .find(|body| {
+                    body.starts_with(&format!("{name} "))
+                        && body.contains(&format!("player :: Player :: {name} "))
+                })
+                .unwrap_or_else(|| panic!("no generated host function for Player::{name}"));
+            assert!(body.contains("run_blocking"), "{name}: {body}");
+        }
+    }
+
     #[test]
     fn rejects_missing_particle_options() {
         use crate::pumpkin::plugin::java_packets::CParticle;

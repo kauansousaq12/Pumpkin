@@ -316,6 +316,10 @@ impl MerchantScreenHandler {
 }
 
 impl ScreenHandler for MerchantScreenHandler {
+    fn loose_slots(&self) -> Option<(Arc<dyn Inventory>, usize)> {
+        Some((self.inventory.clone(), 2))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

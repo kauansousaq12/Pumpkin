@@ -5400,6 +5400,10 @@ interface event {
         hand: hand,
         /// The block that was interacted with.
         block: string,
+        /// `true` only when the event comes from using the item in hand (eating, drawing a bow,
+        /// placing a boat). Then `block` is what the player looks at, and cancelling stops the item,
+        /// not the click on the block. A click on a block is announced apart, with `false`.
+        from-use-item: bool,
         cancelled: bool
     }
 
@@ -14804,6 +14808,13 @@ interface player {
         set-invulnerable: func(invulnerable: bool);
         /// Returns the player's inventory handle for managing main storage, armor, and equipment.
         get-inventory: func() -> player-inventory;
+        /// Everything the player carries, read in one go: the inventory by slot, and what the open
+        /// window holds that goes back to the player when it closes (cursor, crafting grid, anvil,
+        /// enchanting, trading inputs and the like). Chests, furnaces and other blocks that keep
+        /// their items, and result slots, are not in it, but the cursor of those windows (and of
+        /// plugin menus) is, as is the inventory's own cursor. An error while a click is being handled:
+        /// ask again later.
+        get-carried-items: func() -> result<tuple<list<option<item-stack>>, list<item-stack>>, string>;
         /// Returns the player's ender chest inventory handle.
         get-ender-chest: func() -> inventory;
         /// Returns the index of the currently selected hotbar slot (0-8).
@@ -18882,6 +18893,11 @@ interface %world {
         /// Asynchronously loads the chunk at the specified coordinates from disk, or generates it if `generate` is true.
         /// Returns `none` if `generate` is false and the chunk has not been generated yet.
         load-chunk: async func(x: s32, z: s32, generate: bool) -> option<chunk>;
+        /// Nine map colour ids of a chunk, three rows of three, west to east and north to south:
+        /// in each part of 5 or 6 blocks a side, the colour seen most often from above. A column
+        /// shows its highest block that has a colour, and 0 when none has. Never generates:
+        /// `none` when the chunk does not exist.
+        map-colors: async func(x: s32, z: s32) -> option<list<u8>>;
         /// Asynchronously loads or generates the chunk at the specified chunk coordinates.
         get-chunk-at-async: async func(x: s32, z: s32) -> chunk;
         /// Deletes an unloaded chunk at the specified chunk coordinates from region storage on disk.

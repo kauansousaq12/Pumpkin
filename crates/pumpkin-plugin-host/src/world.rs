@@ -1109,6 +1109,14 @@ impl WorldHandle {
         Some((Arc::clone(&self.0), Arc::downgrade(&chunk)))
     }
 
+    /// Nine map colour ids of a chunk, three rows of three, west to east and north to south:
+    /// in each part of 5 or 6 blocks a side, the colour seen most often from above. A column
+    /// shows its highest block that has a colour, and 0 when none has. Never generates:
+    /// `none` when the chunk does not exist.
+    pub async fn map_colors(&self, x: i32, z: i32) -> Option<Vec<u8>> {
+        Some(self.0.map_colors(Vector2::new(x, z)).await?.to_vec())
+    }
+
     /// Asynchronously loads or generates the chunk at the specified chunk coordinates.
     pub async fn get_chunk_at_async(&self, x: i32, z: i32) -> HostResult<Chunk> {
         let pos = Vector2::new(x, z);
