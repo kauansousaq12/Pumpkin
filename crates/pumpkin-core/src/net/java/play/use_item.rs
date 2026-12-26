@@ -40,6 +40,7 @@ impl JavaClient {
             );
         consume_event = server.plugin_manager.fire_blocking(server, consume_event);
         if consume_event.cancelled {
+            player.resync_refused_use();
             return;
         }
 
@@ -81,11 +82,19 @@ impl JavaClient {
             server;
             event;
             'after: {
-                // Arms, eats or swaps armor: none of it happens when the event is cancelled.
-                Self::prepare_hand_item_for_use(player, hand, &mut item_in_hand);
-                server
-                    .item_registry
-                    .on_use_with_rotation(&stack_for_use, player, use_yaw, use_pitch, hand);
+                // Arms, eats or swaps armor: none of it happens when the event is cancelled,
+                // or when a handler changed what the hand holds.
+                if player.still_holds(hand, &stack_for_use) {
+                    Self::prepare_hand_item_for_use(player, hand, &mut item_in_hand);
+                    server
+                        .item_registry
+                        .on_use_with_rotation(&stack_for_use, player, use_yaw, use_pitch, hand);
+                } else {
+                    player.resync_refused_use();
+                }
+            }
+            'cancelled: {
+                player.resync_refused_use();
             }
         }}
     }
@@ -346,7 +355,6 @@ mod tests {
             .level
             .loaded_chunks
             .insert(Vector2::new(2, 2), ChunkData::empty_sync(2, 2));
-        // Away from spawn, where a player who is not an operator may click blocks.
         let floor = BlockPos::new(40, 63, 40);
         world.set_block_state(
             &floor,
@@ -355,6 +363,10 @@ mod tests {
         );
         let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Clicker")?;
         player.set_client_loaded(true);
+        // The test world's spawn is random: an operator is not stopped by spawn protection.
+        player
+            .permission_lvl
+            .store(pumpkin_util::permission::PermissionLvl::Four);
         player.get_entity().set_pos(Vector3::new(40.5, 64.0, 40.5));
         player.inventory.set_held_item(ItemStack::new(1, item));
         player
@@ -426,12 +438,168 @@ mod tests {
             for (on_block, pitch) in [(true, 90.0), (false, -90.0)] {
                 // Cancelling the click on the block leaves the item usable.
                 let (seen, drawn) = click_then_use(item, on_block, pitch, Some(false)).await?;
-                assert_eq!(seen.len(), 1 + usize::from(on_block));
+                assert_eq!(
+                    seen.len(),
+                    1 + usize::from(on_block),
+                    "{} {on_block} {:?}",
+                    item.registry_key,
+                    seen.iter()
+                        .map(|(used, action)| (
+                            *used,
+                            action.is_right_click(),
+                            *action == InteractAction::RightClickBlock
+                        ))
+                        .collect::<Vec<_>>()
+                );
                 assert!(drawn, "{} {on_block}", item.registry_key);
                 let (_, drawn) = click_then_use(item, on_block, pitch, Some(true)).await?;
                 assert!(!drawn, "{} {on_block}", item.registry_key);
             }
         }
+        Ok(())
+    }
+
+    /// Moves the hand item to slot 9 while the use is announced, leaving `left` behind.
+    struct Takes {
+        left: Option<&'static Item>,
+    }
+
+    impl crate::plugin::EventRwHandler<PlayerInteractEvent> for Takes {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut PlayerInteractEvent,
+        ) -> crate::plugin::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                let inventory = event.player.inventory();
+                inventory.set_stack(9, inventory.held_item());
+                inventory.set_held_item(
+                    self.left
+                        .map_or_else(|| ItemStack::EMPTY.clone(), |item| ItemStack::new(1, item)),
+                );
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hand_changed_by_the_handler_is_not_used_nor_copied()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for item in [&Item::IRON_HELMET, &Item::WATER_BUCKET, &Item::BREAD] {
+            for left in [None, Some(&Item::STONE)] {
+                let folder = tempfile::tempdir()?;
+                let server = test_support::server(&folder).await?;
+                let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+                world
+                    .level
+                    .loaded_chunks
+                    .insert(Vector2::new(2, 2), ChunkData::empty_sync(2, 2));
+                world.set_block_state(
+                    &BlockPos::new(40, 63, 40),
+                    Block::STONE.default_state.id,
+                    BlockFlags::NOTIFY_LISTENERS,
+                );
+                let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Taken")?;
+                player.set_client_loaded(true);
+                player.get_entity().set_pos(Vector3::new(40.5, 64.0, 40.5));
+                player.hunger_manager.level.store(10);
+                player.inventory.set_held_item(ItemStack::new(1, item));
+                server.plugin_manager.register_blocking(
+                    Arc::new(Takes { left }),
+                    crate::plugin::EventPriority::Normal,
+                    None,
+                );
+
+                let client = player.client.java().ok_or("expected Java client")?;
+                let use_item = SUseItem {
+                    hand: VarInt(i32::from(Hand::Right.packet_id())),
+                    sequence: VarInt(1),
+                    yaw: 0.0,
+                    pitch: 90.0,
+                };
+                client.handle_use_item(&player, &use_item, &server);
+
+                let name = item.registry_key;
+                let copies = (0..player.inventory.size())
+                    .map(|slot| player.inventory.get_stack(slot))
+                    .filter(|stack| stack.item == item && !stack.is_empty())
+                    .map(|stack| u32::from(stack.item_count))
+                    .sum::<u32>();
+                assert_eq!(copies, 1, "{name}");
+                assert_eq!(player.inventory.get_stack(9).item, item, "{name}");
+                assert_eq!(
+                    player.inventory.held_item().is_empty(),
+                    left.is_none(),
+                    "{name}"
+                );
+                assert!(
+                    player
+                        .living_entity
+                        .active_hand
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_none(),
+                    "{name}"
+                );
+                assert_eq!(
+                    world.get_block(&BlockPos::new(40, 64, 40)),
+                    &Block::AIR,
+                    "{name}"
+                );
+                world.level.shutdown().await;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_use_sends_the_inventory_again() -> Result<(), Box<dyn std::error::Error>> {
+        use pumpkin_data::packet::CURRENT_MC_VERSION;
+        use pumpkin_protocol::{
+            java::{client::play::CSetContainerContent, packet_decoder::TCPNetworkDecoder},
+            packet::MultiVersionJavaPacket,
+        };
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(2, 2), ChunkData::empty_sync(2, 2));
+        let (player, peer) = test_support::java_sound_recipient(&server, &world, "Refused")?;
+        player.set_client_loaded(true);
+        player
+            .screen_handler_sync_handler
+            .store_player(player.clone());
+        player.on_screen_handler_opened(&player.player_screen_handler);
+        player
+            .inventory
+            .set_held_item(ItemStack::new(1, &Item::IRON_HELMET));
+        server.plugin_manager.register_blocking(
+            Arc::new(Sources {
+                seen: Mutex::default(),
+                cancel: Some(true),
+            }),
+            crate::plugin::EventPriority::Normal,
+            None,
+        );
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
+        let wanted = CSetContainerContent::to_id(CURRENT_MC_VERSION);
+        let client = player.client.java().ok_or("expected Java client")?;
+        let use_item = SUseItem {
+            hand: VarInt(i32::from(Hand::Right.packet_id())),
+            sequence: VarInt(1),
+            yaw: 0.0,
+            pitch: -90.0,
+        };
+        client.handle_use_item(&player, &use_item, &server);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while decoder.get_raw_packet().await?.id != wanted {}
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await??;
+        world.level.shutdown().await;
         Ok(())
     }
 }

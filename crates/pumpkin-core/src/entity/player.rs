@@ -8451,6 +8451,23 @@ impl Player {
         screen_handler.update_sync_handler(self.screen_handler_sync_handler.clone());
     }
 
+    /// Whether `hand` still holds what an event was announced with. Handlers run between the
+    /// two, and acting on the old stack after they moved it would copy it.
+    pub(crate) fn still_holds(&self, hand: Hand, announced: &ItemStack) -> bool {
+        let held = self.inventory().get_stack_in_hand(hand);
+        held.item_count == announced.item_count && held.are_items_and_components_equal(announced)
+    }
+
+    /// Sends inventory and food again: the client already showed a use the server refused.
+    pub(crate) fn resync_refused_use(&self) {
+        use pumpkin_inventory::screen_handler::ScreenHandler;
+        self.player_screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sync_state();
+        self.send_health();
+    }
+
     pub fn on_rename_item(self: &Arc<Self>, packet: &SRenameItem<'_>) {
         self.update_last_action_time();
 
