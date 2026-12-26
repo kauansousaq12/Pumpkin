@@ -15,6 +15,14 @@ pub enum PluginInitError {
     UnsupportedApiVersion(String),
     #[error("Plugin was built against a different iteration of the API: {0}")]
     ApiMismatch(wasmtime::Error),
+    #[error(
+        "{file}: built against plugin API {plugin}, this server has {server}: recompile the plugin"
+    )]
+    AbiMismatch {
+        file: String,
+        server: String,
+        plugin: String,
+    },
     #[error("Failed to read plugin file: {0}")]
     FileReadFailed(std::io::Error),
     #[error("Failed to load plugin as component: {0}")]

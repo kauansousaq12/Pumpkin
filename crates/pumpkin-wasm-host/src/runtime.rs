@@ -154,6 +154,7 @@ impl PluginRuntime {
                 plugin_pre,
                 &self.legacy_sync_reentry,
                 &self.cache_dir,
+                path,
             )
             .await?;
             (
@@ -283,13 +284,14 @@ pub async fn init_native_plugin<P: AsRef<Path>>(
             .map_err(PluginInitError::CallInitPluginFailed)?;
 
         let plugin_meta = Arc::clone(&plugin);
-        let metadata = wasm_plugin
+        let mut metadata = wasm_plugin
             .store
             .call_guest(move |mut guest| {
                 Box::pin(async move { plugin_meta.call_get_metadata(&mut guest).await })
             })
             .await
             .map_err(PluginInitError::CallGetMetadataFailed)?;
+        crate::abi::take_abi(path, &mut metadata.permissions)?;
 
         let perms = metadata.permissions.clone();
         wasm_plugin
