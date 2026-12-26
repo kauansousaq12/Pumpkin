@@ -25,6 +25,7 @@ use crossbeam::queue::SegQueue;
 use dashmap::{DashMap, Entry};
 use pumpkin_config::{chunk::ChunkConfig, lighting::LightingEngineConfig, world::LevelConfig};
 use pumpkin_data::biome::Biome;
+use pumpkin_data::chunk::ChunkStatus;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
@@ -1176,6 +1177,33 @@ impl Level {
         let chunk = self.fetch_chunk(pos).await?;
         self.insert_loaded_chunk(pos, chunk.clone());
         Some(f(&chunk))
+    }
+
+    /// The chunk to look at and nothing else: the loaded one, or the stored one without
+    /// publishing it, so no ticket, no saved ticks and nothing to unload. Never generates:
+    /// `None` for a chunk that is missing, unreadable or only half generated.
+    pub async fn peek_full_chunk(&self, pos: Vector2<i32>) -> Option<SyncChunk> {
+        let chunk = if let Some(chunk) = self.read_chunk_sync(&pos, Arc::clone) {
+            chunk
+        } else {
+            // Asked first: fetching would open a region file that may not exist.
+            if !self
+                .chunk_saver
+                .is_chunk_generated(&self.level_folder, pos)
+                .await
+            {
+                return None;
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            self.chunk_saver
+                .fetch_chunks(&self.level_folder, &[pos], tx)
+                .await;
+            match rx.recv().await {
+                Some(LoadedData::Loaded(chunk)) => chunk,
+                _ => return None,
+            }
+        };
+        (chunk.status == ChunkStatus::Full).then_some(chunk)
     }
 
     /// Adds a loaded chunk and, if it wasn't loaded yet, announces it through
@@ -2639,6 +2667,75 @@ mod tests {
         let cached = level.get_entity_chunk(pos).await;
         assert!(Arc::ptr_eq(&first, &cached));
         assert_eq!(cached.data.lock().unwrap().len(), 1);
+    }
+
+    fn level_in(folder: &TempDir) -> Arc<Level> {
+        Level::from_root_folder(
+            &LevelConfig::default(),
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn peeking_at_saved_chunks_leaves_none_loaded() {
+        let folder = TempDir::new().unwrap();
+        let level = level_in(&folder);
+        let far: Vec<_> = (0..2000)
+            .map(|i| Vector2::new(3000 + i % 50, 3000 + i / 50))
+            .collect();
+        let chunks = far
+            .iter()
+            .map(|pos| {
+                let chunk = ChunkData::empty_sync(pos.x, pos.y);
+                chunk.mark_dirty(true);
+                (*pos, chunk)
+            })
+            .collect();
+        level.write_chunks(chunks).await;
+        level.chunk_saver.flush_all().await;
+        // On disk, not queued in memory.
+        assert!(
+            !std::fs::read_dir(&level.level_folder.region_folder)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let before = level.loaded_chunks.len();
+
+        for pos in &far {
+            assert!(level.peek_full_chunk(*pos).await.is_some(), "{pos:?}");
+        }
+
+        assert_eq!(level.loaded_chunks.len(), before);
+    }
+
+    #[tokio::test]
+    async fn peeking_at_a_half_generated_chunk_leaves_it_as_it_was() {
+        let folder = TempDir::new().unwrap();
+        let level = level_in(&folder);
+        let pos = Vector2::new(4000, 4000);
+        let mut half = ChunkData::empty(pos.x, pos.y);
+        half.status = ChunkStatus::Terrain;
+        half.mark_dirty(true);
+        level.write_chunks(vec![(pos, Arc::new(half))]).await;
+        level.chunk_saver.flush_all().await;
+        let stored = || -> Vec<Vec<u8>> {
+            std::fs::read_dir(&level.level_folder.region_folder)
+                .unwrap()
+                .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+                .collect()
+        };
+        let before = stored();
+        assert!(!before.is_empty());
+
+        assert!(level.peek_full_chunk(pos).await.is_none());
+
+        level.chunk_saver.flush_all().await;
+        assert_eq!(stored(), before);
+        assert!(!level.is_chunk_loaded(&pos));
     }
 
     #[tokio::test]
