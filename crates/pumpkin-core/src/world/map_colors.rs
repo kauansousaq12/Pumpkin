@@ -179,7 +179,7 @@ mod tests {
         let level = &world.level;
         let pos = Vector2::new(4000, 4000);
         let mut half = ChunkData::empty(pos.x, pos.y);
-        half.status = ChunkStatus::Noise;
+        half.status = ChunkStatus::Terrain;
         half.mark_dirty(true);
         level
             .chunk_saver
