@@ -57,6 +57,7 @@ wasm-encoder.workspace = true
 wasmtime = { workspace = true, features = ["wat"] }
 tempfile.workspace = true
 wasm-encoder.workspace = true
+arc-swap.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

@@ -529,8 +529,13 @@ impl ToFromWasmEvent for PlayerTeleportEvent {
             .add(self.player.clone())
             .expect("failed to add player resource");
 
+        let to_world = state
+            .add(self.to_world.clone())
+            .expect("failed to add world resource");
+
         Self::Wit {
             player,
+            to_world,
             from_position: to_wasm_position(self.from),
             to_position: to_wasm_position(self.to),
             cancelled: self.cancelled,
@@ -542,6 +547,7 @@ impl ToFromWasmEvent for PlayerTeleportEvent {
             player: consume_player(state, &data.player),
             from: from_wasm_position(data.from_position),
             to: from_wasm_position(data.to_position),
+            to_world: consume_world(state, &data.to_world),
             yaw: None,
             pitch: None,
             cause: TeleportCause::Unknown,
@@ -554,6 +560,7 @@ impl ToFromWasmEvent for PlayerTeleportEvent {
             yaw: self.yaw,
             pitch: self.pitch,
             cause: self.cause,
+            to_world: self.to_world.clone(),
             ..Self::from_wasm_event(data, state)
         };
     }
@@ -851,6 +858,7 @@ const fn to_wasm_interact_action(action: &InteractAction) -> WasmInteractAction 
         InteractAction::LeftClickAir => WasmInteractAction::LeftClickAir,
         InteractAction::RightClickAir => WasmInteractAction::RightClickAir,
         InteractAction::RightClickBlock => WasmInteractAction::RightClickBlock,
+        InteractAction::Physical => WasmInteractAction::Physical,
     }
 }
 
@@ -860,6 +868,7 @@ const fn from_wasm_interact_action(action: WasmInteractAction) -> InteractAction
         WasmInteractAction::LeftClickAir => InteractAction::LeftClickAir,
         WasmInteractAction::RightClickAir => InteractAction::RightClickAir,
         WasmInteractAction::RightClickBlock => InteractAction::RightClickBlock,
+        WasmInteractAction::Physical => InteractAction::Physical,
     }
 }
 

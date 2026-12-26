@@ -153,8 +153,9 @@ pub(crate) fn protocol_dialog_from_wasm(
         links,
         exit_action: None,
         after_action: dialog.after_action.map(|a| match a {
-            AfterAction::Peek => "peek".to_string(),
-            AfterAction::Pop => "pop".to_string(),
+            AfterAction::Close => "close".to_string(),
+            AfterAction::None => "none".to_string(),
+            AfterAction::WaitForResponse => "wait_for_response".to_string(),
         }),
         can_close_with_escape: dialog.can_close_with_escape,
         external_title: dialog
@@ -346,9 +347,13 @@ pub(crate) fn protocol_dialog_to_wasm(
         inputs,
         buttons,
         links,
-        after_action: dialog.after_action.as_deref().map(|a| match a {
-            "peek" => AfterAction::Peek,
-            _ => AfterAction::Pop,
+        after_action: dialog.after_action.as_deref().and_then(|a| match a {
+            "close" | "minecraft:close" => Some(AfterAction::Close),
+            "none" | "minecraft:none" => Some(AfterAction::None),
+            "wait_for_response" | "minecraft:wait_for_response" => {
+                Some(AfterAction::WaitForResponse)
+            }
+            _ => None,
         }),
         can_close_with_escape: dialog.can_close_with_escape,
         external_title,

@@ -4009,6 +4009,32 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
     }
 }
 
+/// Queues a dialog through the normal packet path, where translator plugins see it.
+fn send_dialog(
+    player: &pumpkin_core::entity::player::Player,
+    dialog: DialogNBT<'_>,
+) -> Result<(), String> {
+    let pumpkin_core::net::ClientPlatform::Java(client) = player.client.as_ref() else {
+        return Ok(());
+    };
+    let dialog = pumpkin_protocol::IdOr::Value(dialog);
+    let packet = match client.connection_state.load() {
+        pumpkin_protocol::ConnectionState::Config => client.serialize_packet(
+            &pumpkin_protocol::java::client::config::CConfigShowDialog::new(dialog),
+        ),
+        pumpkin_protocol::ConnectionState::Play => client.serialize_packet(
+            &pumpkin_protocol::java::client::play::CPlayShowDialog::new(dialog),
+        ),
+        _ => return Err("the player is in no state that takes a dialog".to_string()),
+    };
+    let data = packet.map_err(|error| error.to_string())?;
+    if client.try_enqueue_packet_data(data) {
+        Ok(())
+    } else {
+        Err("the connection did not take the dialog".to_string())
+    }
+}
+
 impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
     fn get_version(
         &mut self,
@@ -4317,27 +4343,42 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
                 }
             }
 
-            if let pumpkin_core::net::ClientPlatform::Java(client) = player.client.as_ref() {
-                let dialog =
-                    pumpkin_protocol::IdOr::Value(DialogNBT::from_dialog(&protocol_dialog));
-                let packet = match client.connection_state.load() {
-                    pumpkin_protocol::ConnectionState::Config => client.serialize_packet(
-                        &pumpkin_protocol::java::client::config::CConfigShowDialog::new(dialog),
-                    ),
-                    pumpkin_protocol::ConnectionState::Play => client.serialize_packet(
-                        &pumpkin_protocol::java::client::play::CPlayShowDialog::new(dialog),
-                    ),
-                    _ => return Ok(()),
-                };
-                match packet {
-                    Ok(data) => {
-                        client.try_enqueue_packet_data(data);
-                    }
-                    Err(error) => tracing::warn!("Failed to show a plugin dialog: {error}"),
-                }
+            if let Err(error) = send_dialog(&player, DialogNBT::from_dialog(&protocol_dialog)) {
+                tracing::warn!("Failed to show a plugin dialog: {error}");
             }
 
             Ok(())
+        };
+
+        in_active_context(accessor, operation).await?
+    }
+
+    async fn show_dialog_nbt(
+        accessor: &Accessor<PluginHostState, Self>,
+        player: Resource<pumpkin::plugin::player::JavaPlayer>,
+        dialog: Vec<u8>,
+    ) -> wasmtime::Result<Result<(), String>> {
+        let player = accessor.get_res(&player)?;
+        let compound = match pumpkin_protocol::java::client::dialog::parse_dialog_nbt(&dialog) {
+            Ok(compound) => compound,
+            Err(error) => return Ok(Err(error)),
+        };
+
+        let operation = async move {
+            if let Some(server) = player.world().server.upgrade() {
+                let summary =
+                    pumpkin_protocol::java::client::dialog::Dialog::summary_from_nbt(&compound);
+                let mut event =
+                    pumpkin_core::plugin::api::events::dialog::dialog_show::DialogShowEvent::new(
+                        player.clone(),
+                        summary,
+                    );
+                event = server.plugin_manager.fire(&server, event).await;
+                if event.cancelled {
+                    return Ok(Ok(()));
+                }
+            }
+            Ok(send_dialog(&player, DialogNBT::from_nbt(&compound)))
         };
 
         in_active_context(accessor, operation).await?

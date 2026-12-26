@@ -108,6 +108,7 @@ interface event {
         player: player,
         from-position: position,
         to-position: position,
+        to-world: %world,
         cancelled: bool
     }
 
@@ -210,6 +211,7 @@ interface event {
         left-click-air,
         right-click-air,
         right-click-block,
+        physical,
     }
 
     record player-interact-event {
@@ -276,6 +278,8 @@ interface event {
     record block-break-event {
         target-world: %world,
         player: option<player>,
+        breaker-entity-id: option<s32>,
+        shooter-uuid: option<uuid>,
         block: string,
         block-pos: block-pos,
         exp: u32,
@@ -619,6 +623,7 @@ interface event {
     record entity-explode-event {
         target-world: %world,
         entity-id: s32,
+        entity-type: string,
         position: position,
         yield-rate: f32,
         affected-blocks: list<block-pos>,
@@ -722,6 +727,7 @@ interface event {
     }
 
     record entity-break-door-event {
+        target-world: %world,
         entity-id: s32,
         block-pos: block-pos,
         cancelled: bool
@@ -773,6 +779,7 @@ interface event {
     }
 
     record entity-interact-event {
+        target-world: %world,
         entity-id: s32,
         block-pos: block-pos,
         cancelled: bool
@@ -1475,6 +1482,7 @@ interface event {
     }
 
     record block-dispense-event {
+        target-world: %world,
         block-pos: block-pos,
         item-name: string,
         cancelled: bool
@@ -1543,10 +1551,18 @@ interface event {
         map-id: s32
     }
 
+    enum hanging-break-reason {
+        support,
+        explosion,
+        entity,
+        other,
+    }
+
     record hanging-break-event {
         target-world: %world,
         entity-id: s32,
         remover-entity-id: option<s32>,
+        reason: hanging-break-reason,
         cancelled: bool
     }
 
@@ -1554,6 +1570,7 @@ interface event {
         target-world: %world,
         entity-id: s32,
         remover-entity-id: s32,
+        shooter-uuid: option<uuid>,
         cancelled: bool
     }
 
@@ -2001,15 +2018,19 @@ interface event {
     }
 
     record vehicle-damage-event {
+        target-world: %world,
         vehicle-id: s32,
         damage: f32,
         attacker-id: option<s32>,
+        shooter-uuid: option<uuid>,
         cancelled: bool
     }
 
     record vehicle-destroy-event {
+        target-world: %world,
         vehicle-id: s32,
         attacker-id: option<s32>,
+        shooter-uuid: option<uuid>,
         cancelled: bool
     }
 

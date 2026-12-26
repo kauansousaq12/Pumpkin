@@ -344,6 +344,45 @@ impl ItemFrameEntity {
         }
     }
 
+    fn damage_allowed(
+        &self,
+        amount: f32,
+        damage_type: DamageType,
+        source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) -> bool {
+        let Some(damager) = source.or(cause) else {
+            return true;
+        };
+        let world = self.entity.world.load_full();
+        let Some(server) = world.server.upgrade() else {
+            return true;
+        };
+        let shooter_uuid = crate::entity::projectile::owner::shooter_uuid(source).or_else(|| {
+            cause
+                .filter(|cause| {
+                    source.is_some_and(|source| {
+                        source.get_entity().entity_id != cause.get_entity().entity_id
+                    })
+                })
+                .map(|cause| cause.get_entity().entity_uuid)
+        });
+        let event =
+            crate::plugin::api::events::entity::entity_damage_by_entity::EntityDamageByEntityEvent {
+                world,
+                entity_id: self.entity.entity_id,
+                damager_id: damager.get_entity().entity_id,
+                shooter_uuid,
+                damage: amount,
+                cause: format!("{damage_type:?}"),
+                cancelled: false,
+            };
+        !server
+            .plugin_manager
+            .fire_blocking(&server, event)
+            .cancelled
+    }
+
     pub fn drop_item(&self, caused_by: Option<&dyn EntityBase>, with_frame: bool) {
         if self.is_fixed() {
             return;
@@ -570,10 +609,10 @@ impl EntityBase for ItemFrameEntity {
     fn damage_with_context(
         &self,
         _caller: &dyn EntityBase,
-        _amount: f32,
+        amount: f32,
         damage_type: DamageType,
         _position: Option<Vector3<f64>>,
-        _source: Option<&dyn EntityBase>,
+        source: Option<&dyn EntityBase>,
         cause: Option<&dyn EntityBase>,
     ) -> bool {
         let fixed = self.is_fixed();
@@ -590,9 +629,14 @@ impl EntityBase for ItemFrameEntity {
             && !damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_EXPLOSION)
             && !self.get_item().is_empty();
         if remove_item {
+            // Knocking the item out is damage to the frame, not the frame breaking.
+            if !self.damage_allowed(amount, damage_type, source, cause) {
+                return false;
+            }
             self.drop_item(cause, false);
         } else {
             if super::mob_damage_blocked(&self.entity, cause)
+                || !super::hanging_break_allowed(&self.entity, damage_type, source, cause)
                 || !super::kill_with_damage(self, &self.last_damage, cause)
             {
                 return false;

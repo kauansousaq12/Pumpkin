@@ -1,6 +1,9 @@
 use crate::state::PluginHostState;
 use crate::{
-    events::{CleanupEvent, ToFromWasmEvent, from_wasm_block_position, to_wasm_block_position},
+    events::{
+        CleanupEvent, ToFromWasmEvent, consume_world, from_wasm_block_position,
+        to_wasm_block_position,
+    },
     pumpkin::plugin::event::{
         VehicleBlockCollisionEvent as VehicleBlockCollisionEventData,
         VehicleCollisionEvent as VehicleCollisionEventData,
@@ -95,8 +98,15 @@ impl ToFromWasmEvent for VehicleCreateEvent {
 impl ToFromWasmEvent for VehicleDamageEvent {
     type Wit = VehicleDamageEventData;
 
-    fn to_wasm_event(&self, _state: &mut PluginHostState) -> Self::Wit {
+    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
+        let target_world = state
+            .add(self.world.clone())
+            .expect("failed to add world resource");
         Self::Wit {
+            target_world,
+            shooter_uuid: self.shooter_uuid.as_ref().map(
+                <crate::bindings::pumpkin::plugin::uuid::Uuid as crate::uuid::UuidExt>::to_wit,
+            ),
             vehicle_id: self.vehicle_id,
             damage: self.damage,
             attacker_id: self.attacker_id,
@@ -104,8 +114,12 @@ impl ToFromWasmEvent for VehicleDamageEvent {
         }
     }
 
-    fn from_wasm_event(data: Self::Wit, _state: &mut PluginHostState) -> Self {
+    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
         Self {
+            world: consume_world(state, &data.target_world),
+            shooter_uuid: data.shooter_uuid.as_ref().map(
+                <crate::bindings::pumpkin::plugin::uuid::Uuid as crate::uuid::UuidExt>::from_wit,
+            ),
             vehicle_id: data.vehicle_id,
             damage: data.damage,
             attacker_id: data.attacker_id,
@@ -124,16 +138,27 @@ impl ToFromWasmEvent for VehicleDamageEvent {
 impl ToFromWasmEvent for VehicleDestroyEvent {
     type Wit = VehicleDestroyEventData;
 
-    fn to_wasm_event(&self, _state: &mut PluginHostState) -> Self::Wit {
+    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
+        let target_world = state
+            .add(self.world.clone())
+            .expect("failed to add world resource");
         Self::Wit {
+            target_world,
+            shooter_uuid: self.shooter_uuid.as_ref().map(
+                <crate::bindings::pumpkin::plugin::uuid::Uuid as crate::uuid::UuidExt>::to_wit,
+            ),
             vehicle_id: self.vehicle_id,
             attacker_id: self.attacker_id,
             cancelled: self.cancelled,
         }
     }
 
-    fn from_wasm_event(data: Self::Wit, _state: &mut PluginHostState) -> Self {
+    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
         Self {
+            world: consume_world(state, &data.target_world),
+            shooter_uuid: data.shooter_uuid.as_ref().map(
+                <crate::bindings::pumpkin::plugin::uuid::Uuid as crate::uuid::UuidExt>::from_wit,
+            ),
             vehicle_id: data.vehicle_id,
             attacker_id: data.attacker_id,
             cancelled: data.cancelled,

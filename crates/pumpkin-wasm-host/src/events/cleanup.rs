@@ -90,6 +90,7 @@ impl CleanupEvent for wit_event::PlayerMoveEvent {
 impl CleanupEvent for wit_event::PlayerTeleportEvent {
     fn cleanup_event(&self, state: &mut PluginHostState) {
         cleanup_player(state, &self.player);
+        cleanup_world(state, &self.to_world);
     }
 }
 
@@ -601,7 +602,9 @@ impl CleanupEvent for wit_event::BlockFadeEvent {
 }
 
 impl CleanupEvent for wit_event::BlockDispenseEvent {
-    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+    fn cleanup_event(&self, state: &mut PluginHostState) {
+        cleanup_world(state, &self.target_world);
+    }
 }
 
 impl CleanupEvent for wit_event::BlockExplodeEvent {
@@ -853,11 +856,15 @@ impl CleanupEvent for wit_event::VehicleCreateEvent {
 }
 
 impl CleanupEvent for wit_event::VehicleDamageEvent {
-    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+    fn cleanup_event(&self, state: &mut PluginHostState) {
+        cleanup_world(state, &self.target_world);
+    }
 }
 
 impl CleanupEvent for wit_event::VehicleDestroyEvent {
-    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+    fn cleanup_event(&self, state: &mut PluginHostState) {
+        cleanup_world(state, &self.target_world);
+    }
 }
 
 impl CleanupEvent for wit_event::VehicleEnterEvent {
@@ -1107,7 +1114,9 @@ impl CleanupEvent for wit_event::EnderDragonChangePhaseEvent {
 }
 
 impl CleanupEvent for wit_event::EntityBreakDoorEvent {
-    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+    fn cleanup_event(&self, state: &mut PluginHostState) {
+        cleanup_world(state, &self.target_world);
+    }
 }
 
 impl CleanupEvent for wit_event::EntityChangeBlockEvent {
@@ -1139,7 +1148,9 @@ impl CleanupEvent for wit_event::EntityExhaustionEvent {
 }
 
 impl CleanupEvent for wit_event::EntityInteractEvent {
-    fn cleanup_event(&self, _state: &mut PluginHostState) {}
+    fn cleanup_event(&self, state: &mut PluginHostState) {
+        cleanup_world(state, &self.target_world);
+    }
 }
 
 impl CleanupEvent for wit_event::EntityKnockbackEvent {

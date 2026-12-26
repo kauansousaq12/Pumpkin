@@ -314,7 +314,7 @@ impl Mob for RavagerEntity {
                     let block = world.get_block(&pos);
                     if block.has_tag(&tag::Block::MINECRAFT_LEAVES)
                         && world
-                            .break_block(&pos, None, BlockFlags::NOTIFY_ALL)
+                            .break_block_by(&pos, BlockFlags::NOTIFY_ALL, entity.entity_id)
                             .is_some()
                     {
                         destroyed = true;

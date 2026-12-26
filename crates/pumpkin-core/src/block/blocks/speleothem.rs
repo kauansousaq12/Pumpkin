@@ -595,8 +595,11 @@ impl BlockBehaviour for SpeleothemBlock {
             && projectile.entity_type == &EntityType::TRIDENT
             && projectile.velocity.load().length() > MIN_TRIDENT_VELOCITY_TO_BREAK_SPELEOTHEM
         {
-            args.world
-                .break_block(args.position, None, BlockFlags::NOTIFY_ALL);
+            args.world.break_block_by(
+                args.position,
+                BlockFlags::NOTIFY_ALL,
+                args.projectile.get_entity().entity_id,
+            );
         }
     }
 

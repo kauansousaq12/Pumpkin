@@ -55,10 +55,12 @@ impl BatEntity {
         {
             return false;
         }
-        if rand::random_bool(0.5) {
+        if crate::world::spawner::spawn_rng().random_bool(0.5) {
             return false;
         }
-        if world.get_max_local_raw_brightness(pos) > rand::random_range(0..4) {
+        if world.get_max_local_raw_brightness(pos)
+            > crate::world::spawner::spawn_rng().random_range(0..4)
+        {
             return false;
         }
         let below_pos = BlockPos::new(pos.0.x, pos.0.y - 1, pos.0.z);

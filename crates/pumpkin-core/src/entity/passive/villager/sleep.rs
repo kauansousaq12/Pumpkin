@@ -35,15 +35,21 @@ impl VillagerEntity {
         self.get_entity()
             .set_pos(bed_pos.to_f64().add_raw(0.0, height + ADJUST_HEIGHT, 0.0));
         BedBlock::set_occupied(true, &world, block, &bed_pos, state.id);
+        self.get_entity().set_velocity(Vector3::default());
+        self.restore_sleeping(bed_pos);
+        true
+    }
+
+    /// Marks the villager as asleep in `bed_pos`, without touching the bed: a loaded villager's
+    /// bed was saved already occupied.
+    pub(crate) fn restore_sleeping(&self, bed_pos: BlockPos) {
         self.get_entity().set_pose(EntityPose::Sleeping);
         self.get_entity()
             .set_synced_data(tracked_data::villager::SLEEPING_POS_ID, Some(bed_pos));
-        self.get_entity().set_velocity(Vector3::default());
         *self
             .sleeping_pos
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bed_pos);
-        true
     }
 
     pub fn stop_sleeping(&self) {

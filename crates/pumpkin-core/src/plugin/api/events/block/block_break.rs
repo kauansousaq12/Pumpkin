@@ -20,6 +20,14 @@ pub struct BlockBreakEvent {
     /// The player who is breaking the block, if applicable.
     pub player: Option<Arc<Player>>,
 
+    /// The entity that broke the block without it counting as a player's break: a mob, a
+    /// projectile, a vehicle or whoever trampled an egg. `None` for water, pistons and lost
+    /// support.
+    pub breaker_entity_id: Option<i32>,
+
+    /// Who shot the projectile in `breaker_entity_id`.
+    pub shooter_uuid: Option<uuid::Uuid>,
+
     /// The block that is being broken.
     pub block: &'static Block,
 
@@ -57,6 +65,8 @@ impl BlockBreakEvent {
         Self {
             world,
             player,
+            breaker_entity_id: None,
+            shooter_uuid: None,
             block,
             block_position,
             exp,

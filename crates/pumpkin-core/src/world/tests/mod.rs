@@ -1,5 +1,8 @@
 mod cancelled_hand_actions;
 mod late_peaceful_tests;
+mod missing_block_entity;
+mod portal_poi_autosave;
+mod shulker_nesting;
 mod tnt_bench;
 
 #[tokio::test]

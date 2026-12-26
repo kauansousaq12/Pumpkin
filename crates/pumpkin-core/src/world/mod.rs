@@ -187,7 +187,7 @@ pub use environment::{EnvironmentAttributes, brightness, sleep_status, time, wea
 pub use pumpkin_data::environment_attribute::{Activity, MoonPhase};
 
 use crate::plugin::api::events::player::player_teleport::TeleportCause;
-use crate::world::natural_spawner::{SpawnState, spawn_for_chunk};
+use crate::world::natural_spawner::{SpawnSnapshot, SpawnState, spawn_for_chunk};
 use crate::world::players::player_touch::{pickup_body, touch_entities};
 use pumpkin_world::chunk::ChunkHeightmapType;
 use uuid::Uuid;
@@ -2025,6 +2025,8 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .should_plan(tickable.len());
         if plan_islands {
+            // Clears what other planning on this thread left behind.
+            entity_islands::take_over_budget();
             let islands = (|| {
                 let mut passive_writes = Vec::new();
                 let observes_block_writes =
@@ -2084,6 +2086,13 @@ impl World {
                     .sort_by_key(|island| std::cmp::Reverse(island.len()));
                 Some(islands)
             })();
+            if entity_islands::take_over_budget() {
+                self.island_schedule
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .cost
+                    .refused_over_budget();
+            }
             let parallel = self
                 .island_schedule
                 .lock()
@@ -2511,9 +2520,10 @@ impl World {
         if !spawn_list.is_empty() {
             spawning_chunks.shuffle(&mut rng());
         }
+        let around = SpawnSnapshot::new(self);
         for (pos, chunk) in &spawning_chunks {
             chunk.inhabited_time.fetch_add(1, Relaxed);
-            self.tick_spawning_chunk(*pos, chunk, &spawn_list, &spawn_state);
+            self.tick_spawning_chunk(&around, *pos, chunk, &spawn_list, &spawn_state);
         }
         spawning_chunks.clear();
         *self
@@ -2532,22 +2542,18 @@ impl World {
 
     pub fn tick_spawning_chunk(
         self: &Arc<Self>,
+        around: &SpawnSnapshot,
         chunk_pos: Vector2<i32>,
         chunk: &Arc<ChunkData>,
         spawn_list: &Vec<&'static MobCategory>,
         spawn_state: &Arc<SpawnState>,
     ) {
-        if spawn_list.is_empty()
-            || !self
-                .worldborder
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_chunk(chunk_pos.x, chunk_pos.y)
-        {
+        if spawn_list.is_empty() || !around.contains_chunk(chunk_pos) {
             return;
         }
         spawn_for_chunk(
             self,
+            around,
             chunk_pos,
             chunk,
             spawn_state,
@@ -5333,7 +5339,17 @@ impl World {
         cause: Option<&Arc<Player>>,
         flags: BlockFlags,
     ) -> Option<BlockStateId> {
-        self.break_block_inner(position, cause, flags, None, None, None)
+        self.break_block_inner(position, cause, flags, None, None, None, None)
+    }
+
+    /// `break_block` for an entity whose break is not a player's, so the event names it.
+    pub(crate) fn break_block_by(
+        self: &Arc<Self>,
+        position: &BlockPos,
+        flags: BlockFlags,
+        entity_id: i32,
+    ) -> Option<BlockStateId> {
+        self.break_block_inner(position, None, flags, None, None, None, Some(entity_id))
     }
 
     /// Direct player mining, excluding secondary breaks such as the other half of a door.
@@ -5351,6 +5367,7 @@ impl World {
             None,
             Some(player.as_ref()),
             Some(tool),
+            None,
         )
     }
 
@@ -5366,7 +5383,16 @@ impl World {
         if !self.is_in_build_limit(*position) {
             return None;
         }
-        self.break_block_inner(position, None, flags, Some(expected), breaker, None)
+        let entity_id = breaker.map(|entity| entity.get_entity().entity_id);
+        self.break_block_inner(
+            position,
+            None,
+            flags,
+            Some(expected),
+            breaker,
+            None,
+            entity_id,
+        )
     }
 
     fn reject_protected_break(&self, cause: Option<&Arc<Player>>, position: &BlockPos) -> bool {
@@ -5417,6 +5443,7 @@ impl World {
         Some(broken_block_state)
     }
 
+    #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
     fn break_block_inner(
         self: &Arc<Self>,
         position: &BlockPos,
@@ -5425,6 +5452,7 @@ impl World {
         expected: Option<BlockStateId>,
         breaker: Option<&dyn EntityBase>,
         mining_tool: Option<&ItemStack>,
+        breaker_entity_id: Option<i32>,
     ) -> Option<BlockStateId> {
         if self.reject_protected_break(cause, position) {
             return None;
@@ -5445,8 +5473,14 @@ impl World {
             None
         };
         let state_id = broken_block_state.id;
-        let experience =
-            self.fire_block_break_event(position, broken_block, state_id, cause, &mut flags)?;
+        let experience = self.fire_block_break_event(
+            position,
+            broken_block,
+            state_id,
+            cause,
+            breaker_entity_id,
+            &mut flags,
+        )?;
         let state = self.player_will_destroy(
             position,
             broken_block,
@@ -5650,6 +5684,7 @@ impl World {
         broken_block: &'static Block,
         state: BlockStateId,
         cause: Option<&Arc<Player>>,
+        breaker_entity_id: Option<i32>,
         flags: &mut BlockFlags,
     ) -> Option<u32> {
         if flags.contains(BlockFlags::SKIP_DROPS)
@@ -5676,6 +5711,12 @@ impl World {
                 }),
             !flags.contains(BlockFlags::SKIP_DROPS),
         );
+        event.breaker_entity_id = breaker_entity_id;
+        event.shooter_uuid = breaker_entity_id
+            .and_then(|id| self.get_entity_by_id(id))
+            .and_then(|breaker| {
+                crate::entity::projectile::owner::shooter_uuid(Some(breaker.as_ref()))
+            });
         if let Some(server) = self.server.upgrade() {
             event = server.plugin_manager.fire_blocking(&server, event);
         }
@@ -6564,6 +6605,44 @@ impl World {
         }
     }
 
+    /// Gives a block that lost its block entity an empty one, so it opens again. Saved data
+    /// that fails to load is left alone, and so is an unloaded chunk.
+    pub fn restore_missing_block_entity(&self, position: &BlockPos) {
+        if self.get_block_entity(position).is_some() {
+            return;
+        }
+        let state_id = self.get_block_state_id(position);
+        // Vanilla removes a moving piston without one instead of creating it.
+        if state_id.to_block() == &Block::MOVING_PISTON {
+            return;
+        }
+        let Some(entity) =
+            crate::block::entities::create_block_entity_for_state(state_id, *position)
+        else {
+            return;
+        };
+        let chunk_pos = position.chunk_position();
+        let inserted = self.level.read_chunk_sync(&chunk_pos, |chunk| {
+            // Held over the insert, so two players opening at once get the same entity.
+            let pending = chunk
+                .pending_block_entities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.contains_key(position) {
+                return false;
+            }
+            let mut live = self.block_entities.entry(chunk_pos).or_default();
+            if live.contains_key(position) {
+                return false;
+            }
+            live.insert(*position, entity.clone());
+            true
+        });
+        if inserted == Some(true) {
+            self.add_block_entity(entity);
+        }
+    }
+
     pub fn add_block_entity(&self, block_entity: Arc<dyn BlockEntity>) {
         if let Some(weak) = self.weak_self() {
             // Only live NBT applications resolve sign text. Pending chunk entities
@@ -7153,8 +7232,13 @@ impl World {
             self.save_block_entities(chunk_pos);
         }
 
-        if let Ok(mut portal_poi) = self.portal_poi.try_lock()
-            && let Err(error) = portal_poi.save_all()
+        // Without the chunks, POIs wait for the save point too.
+        if write_chunks
+            && let Err(error) = self
+                .portal_poi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .save_all()
         {
             error!("Failed to save POI: {error}");
         }

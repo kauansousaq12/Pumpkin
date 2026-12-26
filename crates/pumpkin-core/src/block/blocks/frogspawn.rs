@@ -120,8 +120,11 @@ impl BlockBehaviour for FrogspawnBlock {
 
     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
         if args.entity.get_entity().entity_type == &EntityType::FALLING_BLOCK {
-            args.world
-                .break_block(args.position, None, BlockFlags::SKIP_DROPS);
+            args.world.break_block_by(
+                args.position,
+                BlockFlags::SKIP_DROPS,
+                args.entity.get_entity().entity_id,
+            );
         }
     }
 }

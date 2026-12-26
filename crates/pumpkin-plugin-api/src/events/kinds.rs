@@ -146,6 +146,7 @@ event_kinds! {
         BlockBrushEvent => BlockBrush, get_block_brush, set_block_brush;
         BlockCookEvent => BlockCook, get_block_cook, set_block_cook;
         BlockDamageAbortEvent => BlockDamageAbort, get_block_damage_abort, set_block_damage_abort;
+        BlockDispenseEvent => BlockDispense, get_block_dispense, set_block_dispense;
         BlockDispenseArmorEvent => BlockDispenseArmor, get_block_dispense_armor, set_block_dispense_armor;
         BlockDispenseLootEvent => BlockDispenseLoot, get_block_dispense_loot, set_block_dispense_loot;
         BlockDropItemEvent => BlockDropItem, get_block_drop_item, set_block_drop_item;
@@ -273,7 +274,6 @@ event_kinds! {
         EntityPickupItemEvent => EntityPickupItem, get_entity_pickup_item, set_entity_pickup_item;
         EntityShootBowEvent => EntityShootBow, get_entity_shoot_bow, set_entity_shoot_bow;
         EntityTransformEvent => EntityTransform, get_entity_transform, set_entity_transform;
-        BlockDispenseEvent => BlockDispense, get_block_dispense, set_block_dispense;
         NotePlayEvent => NotePlay, get_note_play, set_note_play;
         TntPrimeEvent => TntPrime, get_tnt_prime, set_tnt_prime;
         AsyncStructureGenerateEvent => AsyncStructureGenerate, get_async_structure_generate, set_async_structure_generate;

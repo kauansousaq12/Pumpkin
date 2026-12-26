@@ -23,6 +23,7 @@ use pumpkin_config::chunk::ChunkConfig;
 use pumpkin_world::{
     chunk::io::journal::{self, Journal, SavedData},
     level::replay_save_point,
+    poi::PoiRegionCopy,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -82,6 +83,8 @@ struct Point {
     worlds: Vec<Arc<crate::world::World>>,
     /// Dragon fights as of the copy, written once the chunks are.
     fights: Vec<(Arc<crate::world::World>, u64, SavedData)>,
+    /// POI regions changed up to the copy, written once the chunks are.
+    pois: Vec<(Arc<crate::world::World>, PoiRegionCopy)>,
     error: Option<String>,
     copied_at: Instant,
     /// `level.dat` as it was at the copy, so the world age never falls behind the chunks.
@@ -225,6 +228,30 @@ fn write_journal(folder: &Path, journal: &Journal) -> Result<(), String> {
         started.elapsed().saturating_sub(compressing)
     );
     Ok(())
+}
+
+/// Writes the POI copies of a point whose chunks are on disk. A failure here does not fail
+/// the point, loading a chunk rescans its POIs. The others wait for the next point.
+async fn write_pois(pois: Vec<(Arc<crate::world::World>, PoiRegionCopy)>, applied: bool) {
+    if pois.is_empty() {
+        return;
+    }
+    let writing = tokio::task::spawn_blocking(move || {
+        for (world, mut poi) in pois {
+            if applied {
+                let Err(err) = poi.write() else { continue };
+                error!("Failed to save POI: {err}");
+            }
+            world
+                .portal_poi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .restore_dirty(&poi);
+        }
+    });
+    if let Err(err) = writing.await {
+        error!("Failed to join the POI write: {err}");
+    }
 }
 
 /// Writes the regions and saved data files from the journal, then the marker, and drops the
@@ -467,17 +494,29 @@ impl SavePoints {
             .await;
         let handlers = started.elapsed();
         let mut entities = Duration::ZERO;
+        let mut poi_copy = Duration::ZERO;
         let (mut terrain_chunks, mut entity_chunks) = (0, 0);
         let mut point = Point {
             number,
             nonce,
             worlds: Vec::new(),
             fights: Vec::new(),
+            pois: Vec::new(),
             error: None,
             copied_at: started,
             level: server.world_info_snapshot(),
         };
         for world in server.worlds.load().iter() {
+            let copying = Instant::now();
+            let pois = world
+                .portal_poi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take_dirty();
+            point
+                .pois
+                .extend(pois.into_iter().map(|poi| (world.clone(), poi)));
+            poi_copy += copying.elapsed();
             match world.copy_for_save_point().await {
                 Ok((terrain, chunks, took)) => {
                     match world.dragon_fight_for_save_point() {
@@ -498,8 +537,9 @@ impl SavePoints {
         let pause = started.elapsed();
         info!(
             "Save point {number}: paused {pause:?} (handlers {handlers:?}, entities {entities:?}, \
-             chunk copy {:?}), {terrain_chunks} block chunks, {entity_chunks} entity chunks",
-            pause.saturating_sub(handlers + entities)
+             POI copy {poi_copy:?}, chunk copy {:?}), {terrain_chunks} block chunks, \
+             {entity_chunks} entity chunks",
+            pause.saturating_sub(handlers + entities + poi_copy)
         );
         point
     }
@@ -511,6 +551,7 @@ impl SavePoints {
             nonce,
             worlds,
             fights,
+            pois,
             mut error,
             copied_at,
             level,
@@ -567,15 +608,18 @@ impl SavePoints {
         }
         // The point counts from here: a failure to apply is finished on the next start, and
         // the next point writes these chunks again.
+        let mut applied = false;
         if error.is_none() {
             if let Err(err) = apply(server, &worlds, journal).await {
                 error!("Save point {number} is journaled but not applied yet: {err}");
             } else {
+                applied = true;
                 for (world, revision) in fights {
                     world.dragon_fight_saved(revision);
                 }
             }
         }
+        write_pois(pois, applied).await;
         if let Some(err) = &error {
             error!("Save point {number} failed: {err}");
         } else {
@@ -749,14 +793,20 @@ mod tests {
         server.shutdown().await;
     }
 
+    fn set_world_age(server: &Arc<Server>, age: i64) {
+        server.worlds.load()[0].level_time.lock().unwrap().world_age = age;
+    }
+
     /// Saves "one", then dies before, during or after the point that carries "two".
     async fn die_at(stage: &str, folder: &Path) {
         let server = test_support::server_at(folder).await.unwrap();
         let chunk = loaded_chunk(&server);
         note(&chunk, "one");
+        set_world_age(&server, 1000);
         let point = SavePoints::copy(&server).await;
         SavePoints::write(&server, point).await;
         note(&chunk, "two");
+        set_world_age(&server, 2000);
         if stage == "unload" {
             unload(&server, chunk.clone()).await;
         }
@@ -777,11 +827,27 @@ mod tests {
                 nonce: point.nonce,
                 worlds: vec![level.prepare_save_point().await.unwrap()],
             };
+            // The point writes `level.dat` before its journal.
+            write_level(&server, &point.level).unwrap();
             write_journal(folder, &journal).unwrap();
             if stage == "committed" {
                 level.apply_save_point(&journal.worlds[0]).await.unwrap();
             }
             std::process::abort();
+        }
+        if stage == "held" {
+            // The real write, killed as soon as its journal is in place. The held file keeps
+            // the journal there.
+            std::fs::write(std::env::var_os("PUMPKIN_TEST_HOLD_SAVE").unwrap(), "").unwrap();
+            let journaled = async {
+                while !folder.join(JOURNAL).exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                _ = SavePoints::write(&server, point) => panic!("the point was not held"),
+                () = journaled => std::process::abort(),
+            }
         }
         note(&chunk, "three");
         // Unloaded after the copy: it waits for the next point.
@@ -806,6 +872,7 @@ mod tests {
             // The journal is in place, so the point counts and the start finishes it.
             ("journaled", 2, "two"),
             ("committed", 2, "two"),
+            ("held", 2, "two"),
         ] {
             let folder = tempfile::tempdir().unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -814,6 +881,7 @@ mod tests {
                     "--exact",
                 ])
                 .env(CHILD, format!("{stage} {}", folder.path().display()))
+                .env("PUMPKIN_TEST_HOLD_SAVE", folder.path().join("hold"))
                 .status()
                 .unwrap();
             // An assert in the child also fails it, with the test harness exit code.
@@ -833,8 +901,28 @@ mod tests {
                 .get_or_fetch_chunk(CHUNK, |chunk| chunk.get_custom_data("test", "note"))
                 .await;
             assert_eq!(note, Some(NbtTag::String(expected.into())), "{stage}");
+            // Ahead of the point is harmless, behind it is not.
+            let age = world.get_world_age();
+            assert!(age >= 1000 * number as i64, "{stage}: {age}");
             server.shutdown().await;
         }
+    }
+
+    /// `level.dat` comes before the journal: without it there is no point at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_point_that_cannot_write_level_dat_has_no_journal() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = test_support::server(&folder).await.unwrap();
+        let level_dat = server.basic_config.get_world_path().join("level.dat");
+        let _ = std::fs::remove_file(&level_dat);
+        // A directory with something in it cannot be read or renamed over.
+        std::fs::create_dir_all(level_dat.join("in the way")).unwrap();
+        let point = SavePoints::copy(&server).await;
+        SavePoints::write(&server, point).await;
+        assert_eq!(server.save_points.last(), (0, 0));
+        assert!(!server.save_points.folder.join(JOURNAL).exists());
+        std::fs::remove_dir_all(level_dat).unwrap();
+        server.shutdown().await;
     }
 
     struct Started;

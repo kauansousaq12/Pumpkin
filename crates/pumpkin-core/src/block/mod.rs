@@ -425,6 +425,47 @@ pub struct PlayerPlacedArgs<'a> {
     pub player: &'a Player,
 }
 
+/// Asks plugins whether an entity may change a block by stepping on it. Call it only when the
+/// block is about to change.
+#[expect(clippy::option_if_let_else, reason = "two events, not one value")]
+pub(crate) fn may_trample(world: &World, entity: &dyn EntityBase, position: &BlockPos) -> bool {
+    use crate::plugin::api::events::{
+        entity::entity_interact::EntityInteractEvent,
+        player::player_interact_event::{InteractAction, PlayerInteractEvent},
+    };
+    let Some(server) = world.server.upgrade() else {
+        return true;
+    };
+    let id = entity.get_entity().entity_id;
+    // The `Arc` of a player is only reachable through the server's own list.
+    let player = entity.get_player().and_then(|_| {
+        server
+            .get_all_players()
+            .into_iter()
+            .find(|player| player.get_entity().entity_id == id)
+    });
+    if let Some(player) = player {
+        let event = PlayerInteractEvent::new(
+            &player,
+            InteractAction::Physical,
+            world.get_block(position),
+            Some(*position),
+            None,
+            pumpkin_util::Hand::Right,
+        );
+        !server
+            .plugin_manager
+            .fire_blocking(&server, event)
+            .cancelled
+    } else {
+        let event = EntityInteractEvent::new(entity.get_entity().world.load_full(), id, *position);
+        !server
+            .plugin_manager
+            .fire_blocking(&server, event)
+            .cancelled
+    }
+}
+
 pub struct OnLandedUponArgs<'a> {
     pub world: &'a Arc<World>,
     pub block: &'a Block,

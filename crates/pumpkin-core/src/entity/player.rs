@@ -5923,7 +5923,7 @@ impl Player {
 
                 // Fired before anything moves, so a cancel leaves the player where they are.
                 let Some((position, yaw, pitch)) =
-                    self.fire_teleport_event(position, yaw, pitch, cause)
+                    self.fire_teleport_event(position, yaw, pitch, cause, Some(&new_world))
                 else {
                     return false;
                 };
@@ -6259,6 +6259,7 @@ impl Player {
         yaw: Option<f32>,
         pitch: Option<f32>,
         cause: TeleportCause,
+        to_world: Option<&Arc<World>>,
     ) -> Option<(Vector3<f64>, Option<f32>, Option<f32>)> {
         let world = self.world();
         if let Some(server) = world.server.upgrade()
@@ -6269,6 +6270,7 @@ impl Player {
                 player: player_arc,
                 from: self.living_entity.entity.pos.load(),
                 to: position,
+                to_world: to_world.unwrap_or(&world).clone(),
                 yaw,
                 pitch,
                 cause,
@@ -6305,7 +6307,8 @@ impl Player {
         pitch: Option<f32>,
         cause: TeleportCause,
     ) -> bool {
-        let Some((position, yaw, pitch)) = self.fire_teleport_event(position, yaw, pitch, cause)
+        let Some((position, yaw, pitch)) =
+            self.fire_teleport_event(position, yaw, pitch, cause, None)
         else {
             return false;
         };
@@ -9671,7 +9674,8 @@ impl EntityBase for Player {
     ) -> Option<Vector3<f64>> {
         if Arc::ptr_eq(&world, &self.world()) {
             // Same world
-            let (position, yaw, pitch) = self.fire_teleport_event(position, yaw, pitch, cause)?;
+            let (position, yaw, pitch) =
+                self.fire_teleport_event(position, yaw, pitch, cause, None)?;
             // Vanilla `ServerPlayer.teleportTo`.
             if self.is_sleeping() {
                 self.stop_sleep_in_bed(true, true);
@@ -11235,7 +11239,8 @@ mod tests {
             java::{JavaClient, pending::PendingConnection},
         },
         plugin::{
-            BoxFuture, EventPriority, EventRwHandler, player::player_transfer::PlayerTransferEvent,
+            BoxFuture, EventPriority, EventRwHandler,
+            player::{player_teleport::PlayerTeleportEvent, player_transfer::PlayerTransferEvent},
         },
         server::Server,
     };
@@ -11725,6 +11730,59 @@ mod tests {
             .map_err(|err| err.to_string())?;
         server.shutdown().await;
         Ok(packets)
+    }
+
+    struct Destinations(std::sync::Mutex<Vec<(String, String)>>);
+
+    impl crate::plugin::EventRwHandler<PlayerTeleportEvent> for Destinations {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut PlayerTeleportEvent,
+        ) -> crate::plugin::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((
+                        event.player.world().world_key().to_string(),
+                        event.to_world.world_key().to_string(),
+                    ));
+                event.cancelled = true;
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_teleport_event_names_the_destination_world()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support::{java_sound_recipient, server};
+
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let old = server.worlds.load().first().cloned().ok_or("No world")?;
+        let new = server.create_world("arena".into(), old.dimension.clone());
+        let (player, _peer) = java_sound_recipient(&server, &old, "Traveller")?;
+        let destinations = Arc::new(Destinations(std::sync::Mutex::default()));
+        server.plugin_manager.register_blocking(
+            Arc::clone(&destinations),
+            crate::plugin::EventPriority::Normal,
+            None,
+        );
+
+        player
+            .teleport_world(new.clone(), Vector3::new(0.5, 80.0, 0.5), None, None)
+            .await;
+
+        assert_eq!(
+            *destinations
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![(old.world_key().to_string(), new.world_key().to_string())]
+        );
+        server.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]

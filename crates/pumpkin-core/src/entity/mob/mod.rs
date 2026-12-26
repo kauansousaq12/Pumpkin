@@ -1251,7 +1251,7 @@ impl MobEntity {
         pos: &BlockPos,
         is_thundering: bool,
     ) -> bool {
-        let mut rng = rand::rng();
+        let mut rng = crate::world::spawner::spawn_rng();
         let sky_light = world.get_sky_light_level(pos);
         if sky_light > rng.random_range(0..32) {
             return false;
@@ -3486,6 +3486,7 @@ pub trait Mob: EntityBase + Send + Sync {
         let mob = self.get_mob_entity();
         let event =
             crate::plugin::api::events::entity::entity_break_door::EntityBreakDoorEvent::new(
+                mob.living_entity.entity.world.load_full(),
                 mob.living_entity.entity.entity_id,
                 block_pos,
             );
@@ -3509,6 +3510,7 @@ pub trait Mob: EntityBase + Send + Sync {
     fn interact(&self, block_pos: BlockPos) {
         let mob = self.get_mob_entity();
         let event = crate::plugin::api::events::entity::entity_interact::EntityInteractEvent::new(
+            mob.living_entity.entity.world.load_full(),
             mob.living_entity.entity.entity_id,
             block_pos,
         );

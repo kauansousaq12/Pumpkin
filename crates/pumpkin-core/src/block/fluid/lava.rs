@@ -1,4 +1,4 @@
-use super::flowing_trait::FlowingFluid;
+use super::flowing_trait::{FlowingFluid, flow_allowed};
 use super::form_from_fluid;
 use crate::{
     block::{
@@ -257,6 +257,7 @@ impl FlowingFluid for FlowingLava {
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
+        from: &BlockPos,
         pos: &BlockPos,
         new_props: FlowingFluidProperties,
     ) {
@@ -272,6 +273,18 @@ impl FlowingFluid for FlowingLava {
                 .get_fluid(pos)
                 .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER)
         {
+            // The stone replaces the water here, without reaching `apply_spread`.
+            if block == &Block::WATER
+                && !flow_allowed(
+                    world,
+                    from,
+                    pos,
+                    current_state_id,
+                    new_props.to_state_id(fluid),
+                )
+            {
+                return;
+            }
             if block != &Block::WATER
                 || form_from_fluid(world, pos, &Block::WATER, &Block::STONE).is_none()
             {
@@ -286,6 +299,6 @@ impl FlowingFluid for FlowingLava {
         }
 
         // Delegate quiescence, replacement and scheduling to the shared helper
-        self.apply_spread(world, fluid, pos, new_props);
+        self.apply_spread(world, fluid, from, pos, new_props);
     }
 }
