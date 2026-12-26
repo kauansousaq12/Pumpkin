@@ -63,7 +63,7 @@ impl BedrockClient {
     pub fn handle_item_stack_request(
         &self,
         player: &Arc<Player>,
-        packet: pumpkin_protocol::bedrock::server::item_stack_request::SItemStackRequest,
+        mut packet: pumpkin_protocol::bedrock::server::item_stack_request::SItemStackRequest,
     ) {
         use pumpkin_protocol::bedrock::client::item_stack_response::{
             CItemStackResponse, ItemStackResponseContainerInfo, ItemStackResponseInfo,
@@ -77,6 +77,21 @@ impl BedrockClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
+            let is_anvil = current_screen_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .window_type()
+                == Some(pumpkin_data::screen::WindowType::Anvil);
+            // Plugins see the anvil name here too, before the screen is locked.
+            if is_anvil {
+                for name in packet
+                    .requests
+                    .iter_mut()
+                    .flat_map(|r| &mut r.filter_strings)
+                {
+                    *name = player.anvil_name(name);
+                }
+            }
             let mut screen_handler = current_screen_handler
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
