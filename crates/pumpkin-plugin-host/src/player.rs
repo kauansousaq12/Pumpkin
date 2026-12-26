@@ -2251,7 +2251,8 @@ impl Player {
     /// Everything the player carries, read in one go: the inventory by slot, and what the open
     /// window holds that goes back to the player when it closes (cursor, crafting grid, anvil,
     /// enchanting, trading inputs and the like). Chests, furnaces and other blocks that keep
-    /// their items, and result slots, are not in it. An error while a click is being handled:
+    /// their items, and result slots, are not in it, but the cursor of those windows (and of
+    /// plugin menus) is, as is the inventory's own cursor. An error while a click is being handled:
     /// ask again later.
     pub fn get_carried_items(&self) -> Result<(Vec<Option<ItemStack>>, Vec<ItemStack>), String> {
         let (inventory, window) = self.0.carried_items()?;

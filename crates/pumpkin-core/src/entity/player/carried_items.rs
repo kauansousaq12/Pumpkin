@@ -37,9 +37,12 @@ impl Player {
         if let Some(grid) = &grid {
             window.extend(grid.loose_stacks());
         }
-        let cursor = try_lock(&handler.get_behaviour().cursor_stack)?.clone();
-        if !cursor.is_empty() {
-            window.push(cursor);
+        // Each window has its own cursor, and opening another one leaves the inventory's as it was.
+        for handler in std::iter::once(&handler).chain(&grid) {
+            let cursor = try_lock(&handler.get_behaviour().cursor_stack)?.clone();
+            if !cursor.is_empty() {
+                window.push(cursor);
+            }
         }
         let inventory = (0..self.inventory.size())
             .map(|slot| self.inventory.get_stack(slot))
@@ -182,6 +185,45 @@ mod tests {
             assert_eq!(count(&held, &Item::EMERALD), 1, "{name}");
             assert!(in_window.is_empty(), "{name}");
         }
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_inventory_cursor_counts_once_with_or_without_a_chest_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.worlds.load().first().cloned().ok_or("No world")?;
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Holder")?;
+        *player
+            .player_screen_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_behaviour()
+            .cursor_stack
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ItemStack::new(5, &Item::EMERALD);
+        let carried = || {
+            player
+                .carried_items()
+                .map(|(held, window)| count(&held, &Item::EMERALD) + count(&window, &Item::EMERALD))
+        };
+        assert_eq!(carried()?, 5);
+
+        open(
+            &player,
+            window(create_generic_9x3(
+                1,
+                &player.inventory,
+                Arc::new(SimpleInventory::new(27)),
+                player.as_ref(),
+            )),
+        );
+        assert_eq!(carried()?, 5);
+
+        player.close_handled_screen();
+        assert_eq!(carried()?, 5);
         server.shutdown().await;
         Ok(())
     }
