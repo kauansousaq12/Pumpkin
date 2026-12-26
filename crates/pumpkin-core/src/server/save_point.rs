@@ -827,11 +827,27 @@ mod tests {
                 nonce: point.nonce,
                 worlds: vec![level.prepare_save_point().await.unwrap()],
             };
+            // The point writes `level.dat` before its journal.
+            write_level(&server, &point.level).unwrap();
             write_journal(folder, &journal).unwrap();
             if stage == "committed" {
                 level.apply_save_point(&journal.worlds[0]).await.unwrap();
             }
             std::process::abort();
+        }
+        if stage == "held" {
+            // The real write, killed as soon as its journal is in place. The held file keeps
+            // the journal there.
+            std::fs::write(std::env::var_os("PUMPKIN_TEST_HOLD_SAVE").unwrap(), "").unwrap();
+            let journaled = async {
+                while !folder.join(JOURNAL).exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                _ = SavePoints::write(&server, point) => panic!("the point was not held"),
+                () = journaled => std::process::abort(),
+            }
         }
         note(&chunk, "three");
         // Unloaded after the copy: it waits for the next point.
@@ -856,6 +872,7 @@ mod tests {
             // The journal is in place, so the point counts and the start finishes it.
             ("journaled", 2, "two"),
             ("committed", 2, "two"),
+            ("held", 2, "two"),
         ] {
             let folder = tempfile::tempdir().unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -864,6 +881,7 @@ mod tests {
                     "--exact",
                 ])
                 .env(CHILD, format!("{stage} {}", folder.path().display()))
+                .env("PUMPKIN_TEST_HOLD_SAVE", folder.path().join("hold"))
                 .status()
                 .unwrap();
             // An assert in the child also fails it, with the test harness exit code.
@@ -888,6 +906,23 @@ mod tests {
             assert!(age >= 1000 * number as i64, "{stage}: {age}");
             server.shutdown().await;
         }
+    }
+
+    /// `level.dat` comes before the journal: without it there is no point at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_point_that_cannot_write_level_dat_has_no_journal() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = test_support::server(&folder).await.unwrap();
+        let level_dat = server.basic_config.get_world_path().join("level.dat");
+        let _ = std::fs::remove_file(&level_dat);
+        // A directory with something in it cannot be read or renamed over.
+        std::fs::create_dir_all(level_dat.join("in the way")).unwrap();
+        let point = SavePoints::copy(&server).await;
+        SavePoints::write(&server, point).await;
+        assert_eq!(server.save_points.last(), (0, 0));
+        assert!(!server.save_points.folder.join(JOURNAL).exists());
+        std::fs::remove_dir_all(level_dat).unwrap();
+        server.shutdown().await;
     }
 
     struct Started;
