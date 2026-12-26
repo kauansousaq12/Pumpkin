@@ -8468,18 +8468,28 @@ impl Player {
         self.send_health();
     }
 
+    /// The name an anvil takes for `requested`: plugins may rewrite it.
+    pub(crate) fn anvil_name(self: &Arc<Self>, requested: &str) -> String {
+        let event = crate::plugin::api::events::inventory::prepare_anvil::PrepareAnvilEvent::new(
+            self.clone(),
+            requested.to_string(),
+            1,
+        );
+        match self.world().server.upgrade() {
+            Some(server) => {
+                server
+                    .plugin_manager
+                    .fire_blocking(&server, event)
+                    .rename_text
+            }
+            None => event.rename_text,
+        }
+    }
+
     pub fn on_rename_item(self: &Arc<Self>, packet: &SRenameItem<'_>) {
         self.update_last_action_time();
 
-        let prepare_event =
-            crate::plugin::api::events::inventory::prepare_anvil::PrepareAnvilEvent::new(
-                self.clone(),
-                packet.item_name.to_string(),
-                1,
-            );
-        if let Some(server) = self.world().server.upgrade() {
-            server.plugin_manager.fire_blocking(&server, prepare_event);
-        }
+        let name = self.anvil_name(packet.item_name);
 
         let screen_handler_arc = self
             .current_screen_handler
@@ -8494,7 +8504,7 @@ impl Player {
             .as_any_mut()
             .downcast_mut::<pumpkin_inventory::anvil::AnvilScreenHandler>()
         {
-            anvil_handler.set_item_name(packet.item_name, self.has_infinite_materials());
+            anvil_handler.set_item_name(&name, self.has_infinite_materials());
         }
     }
 
@@ -11785,6 +11795,58 @@ mod tests {
                 event.cancelled = true;
             })
         }
+    }
+
+    struct Renamer;
+
+    impl
+        crate::plugin::EventRwHandler<
+            crate::plugin::api::events::inventory::prepare_anvil::PrepareAnvilEvent,
+        > for Renamer
+    {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut crate::plugin::api::events::inventory::prepare_anvil::PrepareAnvilEvent,
+        ) -> crate::plugin::BoxFuture<'a, ()> {
+            Box::pin(async move { event.rename_text = "Allowed".into() })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_anvil_takes_the_name_the_plugin_leaves() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::entity::ai::test_support::{java_sound_recipient, server};
+        use pumpkin_data::{item::Item, item_stack::ItemStack};
+        use pumpkin_inventory::anvil::AnvilScreenHandler;
+        use pumpkin_inventory::{Inventory, SimpleInventory};
+        use pumpkin_protocol::java::server::play::SRenameItem;
+
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.worlds.load().first().cloned().ok_or("No world")?;
+        let (player, _peer) = java_sound_recipient(&server, &world, "Silenced")?;
+        server.plugin_manager.register_blocking(
+            Arc::new(Renamer),
+            crate::plugin::EventPriority::Normal,
+            None,
+        );
+        let anvil = Arc::new(SimpleInventory::new(3));
+        let handler = AnvilScreenHandler::new(1, &player.inventory, anvil.clone());
+        anvil.set_stack(0, ItemStack::new(1, &Item::DIAMOND_SWORD));
+        *player
+            .current_screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Arc::new(std::sync::Mutex::new(handler));
+
+        player.on_rename_item(&SRenameItem {
+            item_name: "Forbidden",
+        });
+
+        assert_eq!(anvil.get_stack(2).get_hover_name(), "Allowed");
+        server.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]

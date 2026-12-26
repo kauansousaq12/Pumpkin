@@ -37,6 +37,7 @@ pub use crate::bindings::pumpkin;
 use wasmtime::component::{Accessor, HasSelf, InstancePre, Linker, Resource};
 use wasmtime::{Engine, Store};
 
+mod abi;
 pub mod args;
 mod bindings;
 pub mod commands;
@@ -773,6 +774,7 @@ pub async fn init_plugin(
     plugin_pre: PluginPre<PluginHostState>,
     legacy_sync_reentry: &LegacySyncReentry,
     cache_dir: &std::path::Path,
+    file: &std::path::Path,
 ) -> Result<(Plugin, Store<PluginHostState>, PluginMetadata), PluginInitError> {
     let mut store = Store::new(
         engine,
@@ -807,7 +809,7 @@ pub async fn init_plugin(
         .map_err(PluginInitError::CallGetMetadataFailed)?
         .map_err(PluginInitError::CallGetMetadataFailed)?;
 
-    let metadata = PluginMetadata {
+    let mut metadata = PluginMetadata {
         name: metadata.name,
         version: metadata.version,
         authors: metadata.authors,
@@ -815,6 +817,7 @@ pub async fn init_plugin(
         dependencies: metadata.dependencies,
         permissions: metadata.permissions,
     };
+    abi::take_abi(file, &mut metadata.permissions)?;
     if !metadata.has_valid_name() {
         return Err(PluginInitError::InvalidPluginName(metadata.name));
     }
