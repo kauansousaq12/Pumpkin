@@ -2111,7 +2111,8 @@ mod tests {
             .living_entity
             .set_attribute_base(&Attributes::FOLLOW_RANGE, 1000.0);
         let config = EntityIslandsConfig::default();
-        let reports = (0..16)
+        // Enough of them to pass `MAX_PLANNING_WORK` with their reach alone.
+        let reports = (0..128)
             .map(|_| EntityReach::of(zombie.as_ref(), &config))
             .collect();
         assert!(resolve(reports, &config).is_none());
@@ -2144,6 +2145,15 @@ mod tests {
             .ok_or("first query refused")?;
         found.sort_unstable();
         assert_eq!(found, (0..65).collect::<Vec<_>>());
+        // Ask again and again until the budget runs out: each query costs at least one.
+        for _ in 0..MAX_PLANNING_WORK {
+            if grid
+                .for_each_overlapping(&mut query, &area, &mut budget, |_| {})
+                .is_none()
+            {
+                break;
+            }
+        }
         assert!(
             grid.for_each_overlapping(&mut query, &area, &mut budget, |_| {})
                 .is_none()
