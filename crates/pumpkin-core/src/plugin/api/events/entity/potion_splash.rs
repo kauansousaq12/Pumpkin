@@ -14,6 +14,8 @@ pub struct PotionSplashEvent {
     pub potion_item: String,
     /// Affected entity IDs.
     pub affected_entities: Vec<i32>,
+    /// Who threw the potion. `None` for a dispenser, a creeper's cloud and the like.
+    pub shooter_uuid: Option<uuid::Uuid>,
 }
 
 impl PotionSplashEvent {
@@ -29,6 +31,7 @@ impl PotionSplashEvent {
             location,
             potion_item,
             affected_entities,
+            shooter_uuid: None,
             cancelled: false,
         }
     }

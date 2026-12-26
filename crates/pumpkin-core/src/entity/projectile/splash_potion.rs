@@ -381,6 +381,7 @@ impl EntityBase for SplashPotionEntity {
                     stack.item.registry_key.to_string(),
                     affected_ids,
                 );
+            event.shooter_uuid = self.thrown.owner.uuid();
             event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 return;

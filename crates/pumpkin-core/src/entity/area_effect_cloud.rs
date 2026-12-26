@@ -139,8 +139,12 @@ impl AreaEffectCloudEntity {
         wait_time_in: i32,
         radius_on_use_in: f32,
         duration_on_use_in: i32,
+        owner_in: Option<uuid::Uuid>,
     ) -> Arc<dyn EntityBase> {
+        let owner = EntityReference::none();
+        owner.set_uuid(owner_in);
         Arc::new(Self {
+            owner,
             item_stack: Mutex::new(item_stack),
             effects: Mutex::new(effects_in),
             radius: Mutex::new(radius_in),
@@ -546,10 +550,9 @@ impl EntityBase for AreaEffectCloudEntity {
                 .iter()
                 .map(|e| e.get_entity().entity_id)
                 .collect();
-            let event = server.plugin_manager.fire_blocking(
-                &server,
-                AreaEffectCloudApplyEvent::new(self.entity.entity_id, ids),
-            );
+            let mut event = AreaEffectCloudApplyEvent::new(self.entity.entity_id, ids);
+            event.shooter_uuid = self.owner.uuid();
+            let event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 return;
             }
