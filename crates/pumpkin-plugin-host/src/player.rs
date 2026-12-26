@@ -1924,7 +1924,9 @@ impl Player {
     }
 
     /// Teleports the player to another world at a specific position.
-    pub async fn teleport_world(
+    // Off the plugin's store: the move waits on work that the store's own task cannot drive.
+    #[api(blocking)]
+    pub fn teleport_world(
         &self,
         world_ref: World,
         position: Position,
@@ -1936,19 +1938,19 @@ impl Player {
         let pitch = pitch.unwrap_or(level_info.spawn_pitch);
         drop(level_info);
 
-        Box::pin(self.0.teleport_world_with_cause(
+        tokio::runtime::Handle::current().block_on(self.0.teleport_world_with_cause(
             world_ref,
             position.into(),
             Some(yaw),
             Some(pitch),
             TeleportCause::Plugin,
-        ))
-        .await;
+        ));
     }
 
     /// Forces the player to respawn.
-    pub async fn respawn(&self) {
-        Box::pin(self.0.respawn()).await;
+    #[api(blocking)]
+    pub fn respawn(&self) {
+        tokio::runtime::Handle::current().block_on(self.0.respawn());
     }
 
     /// Opens a GUI for the player.
