@@ -4379,7 +4379,12 @@ impl Entity {
                 };
                 player.spawn_task(async move {
                     player_arc
-                        .teleport_world_with_vehicle(destination, cause, None)
+                        .teleport_world_with_vehicle(
+                            destination,
+                            cause,
+                            None,
+                            crate::server::save_point::PointGate::Wait,
+                        )
                         .await;
                 });
             }

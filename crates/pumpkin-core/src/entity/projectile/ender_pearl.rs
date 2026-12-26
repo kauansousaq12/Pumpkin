@@ -2,6 +2,7 @@ use crate::block::blocks::bubble_column;
 use crate::entity::mob::spawn::{EntitySpawnReason, finalize_spawn};
 use crate::entity::projectile::owner::ProjectileOwner;
 use crate::plugin::api::events::player::player_teleport::TeleportCause;
+use crate::world::portal::TeleportTransition;
 use pumpkin_util::math::position::BlockPos;
 
 use crate::entity::projectile::ProjectileHit;
@@ -186,12 +187,11 @@ fn teleport_owner(owner: &Arc<dyn EntityBase>, world: &Arc<World>, teleport_pos:
         let destination = world.clone();
         player.clone().spawn_task(async move {
             if player
-                .teleport_world_with_cause(
-                    destination,
-                    teleport_pos,
-                    None,
-                    None,
+                .teleport_world_with_vehicle(
+                    TeleportTransition::absolute(destination, teleport_pos, None, None),
                     TeleportCause::EnderPearl,
+                    None,
+                    crate::server::save_point::PointGate::Wait,
                 )
                 .await
             {

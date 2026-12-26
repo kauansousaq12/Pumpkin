@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crate::entity::ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag};
 use crate::entity::passive::abstract_horse::player_jump_pending_scale;
 use crate::plugin::api::events::enchantment::{EnchantItemEvent, PrepareItemEnchantEvent};
+use crate::server::save_point::PointGate;
 use crate::world::scoreboard::{BedrockScoreboard, Scoreboard, criteria::ObjectiveCriterion};
 use advancement::PlayerAdvancement;
 use arc_swap::ArcSwap;
@@ -5703,6 +5704,7 @@ impl Player {
             TeleportTransition::absolute(new_world, position, yaw, pitch),
             cause,
             None,
+            PointGate::Try { plugin: None },
         )
         .await
     }
@@ -5725,10 +5727,31 @@ impl Player {
                         TeleportTransition::absolute(new_world, position, yaw, pitch),
                         cause,
                         Some(vehicle_id),
+                        PointGate::Wait,
                     )
                     .await;
             });
         }
+    }
+
+    /// [`Self::teleport_world_with_cause`] for a plugin, named if a save point leaves its
+    /// move unprotected.
+    pub async fn teleport_world_for_plugin(
+        self: &Arc<Self>,
+        new_world: Arc<World>,
+        position: Vector3<f64>,
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+        cause: TeleportCause,
+        plugin: Option<&str>,
+    ) -> bool {
+        self.teleport_world_with_vehicle(
+            TeleportTransition::absolute(new_world, position, yaw, pitch),
+            cause,
+            None,
+            PointGate::Try { plugin },
+        )
+        .await
     }
 
     pub(crate) fn on_inside_end_portal(&self, block: &Block) {
@@ -5833,7 +5856,12 @@ impl Player {
                     );
                 } else {
                     player
-                        .teleport_world_with_vehicle(transition, TeleportCause::EndPortal, None)
+                        .teleport_world_with_vehicle(
+                            transition,
+                            TeleportCause::EndPortal,
+                            None,
+                            PointGate::Wait,
+                        )
                         .await;
                 }
             }
@@ -5879,6 +5907,7 @@ impl Player {
         transition: TeleportTransition,
         cause: TeleportCause,
         mount_vehicle_id: Option<i32>,
+        gate: PointGate<'_>,
     ) -> bool {
         let TeleportTransition {
             new_world,
@@ -5930,6 +5959,12 @@ impl Player {
                 if !new_world.can_enter_chunk(self, position).await {
                     return false;
                 }
+                // Held only from here to the new world's list: the events and the terrain
+                // above may take long, and a point must not wait for them.
+                let between = server
+                    .save_points
+                    .hold_for_move(gate, &self.gameprofile.name)
+                    .await;
                 // Another transfer may have taken the player out of `current_world`
                 // while the events ran; then this one must leave its links alone.
                 if !Arc::ptr_eq(&self.living_entity.entity.world.load(), &current_world)
@@ -5959,6 +5994,10 @@ impl Player {
                 let Some(player) = current_world.remove_player(self, false).await else {
                     return false;
                 };
+                // Test build only: keeps the player out of both lists for this long.
+                if let Some(ms) = std::env::var("PROVA_ATRASO_TROCA_MS").ok().and_then(|v| v.parse().ok()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
                 self.living_entity.entity.cancel_gateway();
                 // No await until the player is in the new world's list: the client rebuilds
                 // its level on `Respawn`, so every packet of the new world goes after it.
@@ -6051,6 +6090,7 @@ impl Player {
                     new_list.push(player.clone());
                     new_list
                 });
+                drop(between);
                 new_world.update_sleeping_player_list();
 
                 if new_world.dimension == pumpkin_data::dimension::Dimension::THE_NETHER {
@@ -7143,9 +7183,11 @@ impl Player {
         self.client.address().to_string()
     }
 
-    pub async fn respawn(self: &Arc<Self>) {
+    pub async fn respawn(self: &Arc<Self>, plugin: Option<&str>) {
         self.reset_mining();
-        self.world().respawn_player(self, false).await;
+        self.world()
+            .respawn_player(self, false, PointGate::Try { plugin })
+            .await;
         // The client rebuilt its attribute state on respawn, so send the held
         // weapon modifiers again.
         crate::entity::attributes::send_attribute_updates_for_living(
@@ -9706,7 +9748,12 @@ impl EntityBase for Player {
             // No task on a closed connection, so the player stays where it is.
             self.spawn_task(async move {
                 player_arc
-                    .teleport_world_with_cause(world, position, yaw, pitch, cause)
+                    .teleport_world_with_vehicle(
+                        TeleportTransition::absolute(world, position, yaw, pitch),
+                        cause,
+                        None,
+                        PointGate::Wait,
+                    )
                     .await;
             })
             .map(|_| position)
