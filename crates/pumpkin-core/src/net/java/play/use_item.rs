@@ -602,4 +602,168 @@ mod tests {
         world.level.shutdown().await;
         Ok(())
     }
+
+    async fn bedrock_player(
+        server: &Arc<Server>,
+        world: &Arc<crate::world::World>,
+    ) -> Result<Arc<crate::entity::player::Player>, Box<dyn std::error::Error>> {
+        use crate::net::{
+            ClientPlatform, GameProfile, PlayerConfig, bedrock::nethernet::test_client,
+        };
+
+        let client = test_client(server).await?;
+        let player = Arc::new(crate::entity::player::Player::new(
+            Arc::new(ClientPlatform::Bedrock(client.clone())),
+            GameProfile {
+                id: uuid::Uuid::from_u128(7),
+                name: "Pocket".to_owned(),
+                properties: arc_swap::ArcSwap::default(),
+                profile_actions: None,
+            },
+            PlayerConfig::default(),
+            world,
+            pumpkin_util::GameMode::Survival,
+        ));
+        client.set_player(player.clone());
+        player.set_client_loaded(true);
+        Ok(player)
+    }
+
+    fn bedrock_click_air(player: &Arc<crate::entity::player::Player>) {
+        use pumpkin_protocol::bedrock::server::inventory_transaction::{
+            HandSlot, SInventoryTransaction, TransactionData, UseItemTransactionData,
+        };
+
+        let crate::net::ClientPlatform::Bedrock(client) = player.client.as_ref() else {
+            unreachable!("a Bedrock player");
+        };
+        client.handle_inventory_action(
+            player,
+            SInventoryTransaction {
+                legacy_request_id: VarInt(0),
+                legacy_set_item_slots: Vec::new(),
+                has_value: true,
+                actions: Vec::new(),
+                transaction_type: pumpkin_protocol::codec::var_uint::VarUInt(2),
+                transaction_data: TransactionData::UseItem(UseItemTransactionData {
+                    action_type: VarInt(1),
+                    trigger_type: 0,
+                    block_position: BlockPos::new(0, 0, 0),
+                    block_face: 1,
+                    hot_bar_slot: VarInt(0),
+                    hand: HandSlot::Mainhand,
+                    item_in_hand: Default::default(),
+                    player_position: Vector3::new(0.0, 0.0, 0.0),
+                    click_position: Vector3::new(0.0, 0.0, 0.0),
+                    block_runtime_id: pumpkin_protocol::codec::var_uint::VarUInt(0),
+                    client_prediction: 0,
+                    client_cooldown_state: 0,
+                }),
+            },
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bedrock_does_not_use_nor_copy_a_hand_changed_by_the_handler()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for item in [&Item::IRON_HELMET, &Item::WATER_BUCKET, &Item::BREAD] {
+            for left in [None, Some(&Item::STONE)] {
+                let folder = tempfile::tempdir()?;
+                let server = test_support::server(&folder).await?;
+                let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+                let player = bedrock_player(&server, &world).await?;
+                player.hunger_manager.level.store(10);
+                player.inventory.set_held_item(ItemStack::new(1, item));
+                server.plugin_manager.register_blocking(
+                    Arc::new(Takes { left }),
+                    crate::plugin::EventPriority::Normal,
+                    None,
+                );
+
+                bedrock_click_air(&player);
+
+                let name = item.registry_key;
+                let copies = (0..player.inventory.size())
+                    .map(|slot| player.inventory.get_stack(slot))
+                    .filter(|stack| stack.item == item && !stack.is_empty())
+                    .map(|stack| u32::from(stack.item_count))
+                    .sum::<u32>();
+                assert_eq!(copies, 1, "{name}");
+                assert_eq!(player.inventory.get_stack(9).item, item, "{name}");
+                assert!(
+                    player
+                        .living_entity
+                        .item_in_use
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_none(),
+                    "{name}"
+                );
+                world.level.shutdown().await;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bedrock_sends_the_inventory_again_after_a_cancelled_use()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::plugin::api::events::server::packet::PacketSentEvent;
+        use pumpkin_protocol::{Packet, bedrock::client::inventory_content::CInventoryContent};
+
+        #[derive(Default)]
+        struct Resent(std::sync::atomic::AtomicBool);
+        impl crate::plugin::EventRwHandler<PacketSentEvent> for Resent {
+            fn handle<'a>(
+                &'a self,
+                _server: &'a Arc<Server>,
+                event: &'a mut PacketSentEvent,
+            ) -> crate::plugin::BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    if event.packet_id == CInventoryContent::PACKET_ID {
+                        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            }
+        }
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let player = bedrock_player(&server, &world).await?;
+        player
+            .screen_handler_sync_handler
+            .store_player(player.clone());
+        player.on_screen_handler_opened(&player.player_screen_handler);
+        player
+            .inventory
+            .set_held_item(ItemStack::new(1, &Item::IRON_HELMET));
+        server.plugin_manager.register_blocking(
+            Arc::new(Sources {
+                seen: Mutex::default(),
+                cancel: Some(true),
+            }),
+            crate::plugin::EventPriority::Normal,
+            None,
+        );
+        let resent = Arc::new(Resent::default());
+        server.plugin_manager.register_blocking(
+            Arc::clone(&resent),
+            crate::plugin::EventPriority::Normal,
+            None,
+        );
+
+        bedrock_click_air(&player);
+
+        for _ in 0..100 {
+            if resent.0.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(resent.0.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(player.inventory.held_item().item, &Item::IRON_HELMET);
+        world.level.shutdown().await;
+        Ok(())
+    }
 }
