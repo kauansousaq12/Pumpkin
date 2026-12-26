@@ -1,10 +1,8 @@
-/// Provides types and utilities for displaying rich dialogs to Java Edition players.
-/// These dialogs support various layouts, body elements (text and items), 
-/// and interactive inputs (checkboxes, text fields, sliders).
+// Generated from pumpkin-plugin-host by pumpkin-api-compiler.
 @since(version = 0.1.0)
 interface java-dialogs {
-    use text.{text-component};
     use item-stack.{item-stack};
+    use text.{text-component};
 
     /// Represents the layout and button configuration of a dialog.
     enum dialog-type {
@@ -33,7 +31,7 @@ interface java-dialogs {
         /// A checkbox for true/false states.
         %bool(dialog-input-bool),
         /// A simple string input field.
-        %text(dialog-input-text),
+        text(dialog-input-text),
         /// A slider for numerical input within a range.
         number-range(dialog-input-number-range),
         /// A multiple-choice selection button.
@@ -100,8 +98,7 @@ interface java-dialogs {
     record custom-click-action {
         /// A unique identifier for the action (sent back to the server).
         id: string,
-        /// Optional data to send with the action, encoded as an unnamed NBT tag. It must be a
-        /// compound when the dialog has inputs.
+        /// Optional binary data to send with the action.
         payload: option<list<u8>>,
     }
 
@@ -143,9 +140,7 @@ interface java-dialogs {
         %type: dialog-type,
         /// A list of body elements to display in the main area.
         body: list<dialog-body>,
-        /// A list of interactive input controls. Their values are added to the NBT compound
-        /// payload of a custom click as `input_0`, `input_1` and so on, in list order.
-        /// A single option input sends the index of the chosen option as a string.
+        /// A list of interactive input controls.
         inputs: list<dialog-input>,
         /// A list of clickable buttons (for multi-action and other types).
         buttons: list<action-button>,

@@ -6,6 +6,7 @@ use crate::world::World;
 /// An event that occurs when a vehicle takes damage.
 #[cancellable]
 #[derive(Event, Clone)]
+#[event(writeback = "selective")]
 pub struct VehicleDamageEvent {
     /// The world of the vehicle.
     pub world: Arc<World>,
@@ -14,8 +15,10 @@ pub struct VehicleDamageEvent {
     /// The ID of the vehicle entity.
     pub vehicle_id: i32,
     /// The damage amount.
+    #[event(writable)]
     pub damage: f32,
     /// ID of attacker if applicable.
+    #[event(writable)]
     pub attacker_id: Option<i32>,
 }
 

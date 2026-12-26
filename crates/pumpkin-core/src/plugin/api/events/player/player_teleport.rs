@@ -53,12 +53,15 @@ pub struct PlayerTeleportEvent {
     pub to_world: Arc<World>,
 
     /// The yaw the player ends up with. `None` keeps the player's own view.
+    #[event(extension = "teleport-details")]
     pub yaw: Option<f32>,
 
     /// The pitch the player ends up with. `None` keeps the player's own view.
+    #[event(extension = "teleport-details")]
     pub pitch: Option<f32>,
 
     /// Why the player is teleported.
+    #[event(extension = "teleport-details")]
     pub cause: TeleportCause,
 }
 

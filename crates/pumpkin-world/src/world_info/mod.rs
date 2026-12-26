@@ -61,6 +61,8 @@ pub struct LevelData {
     pub difficulty: Difficulty,
     #[serde(default)]
     pub difficulty_locked: bool,
+    #[serde(rename = "hardcore", default)]
+    pub hardcore: bool,
     #[serde(default)]
     pub last_played: i64,
     #[serde(default = "default_level_name")]
@@ -83,6 +85,9 @@ pub struct LevelData {
     pub level_version: i32,
     #[serde(rename = "map_id", default)]
     pub map_id: i32,
+    /// Ticks the world has run (the game time). Unlike `day_time` it never jumps.
+    #[serde(default)]
+    pub time: i64,
 
     // These are NOT serialized to level.dat, but are still deserialized from it if present.
     // They are loaded and saved by AnvilLevelInfo via the data_files module.
@@ -98,10 +103,6 @@ pub struct LevelData {
     /// Persisted to `data/minecraft/world_clocks.dat`.
     #[serde(skip_serializing, default)]
     pub day_time: i64,
-
-    /// Ticks the world has run (`Time` in level.dat), 0 when never saved.
-    #[serde(skip_serializing, default)]
-    pub game_time: i64,
 
     /// Remaining ticks of forced-clear weather.
     /// Persisted to `data/minecraft/weather.dat`.
@@ -591,6 +592,7 @@ impl LevelData {
             data_version: MAXIMUM_SUPPORTED_WORLD_DATA_VERSION,
             difficulty: DEFAULT_DIFFICULTY,
             difficulty_locked: false,
+            hardcore: false,
             last_played: -1,
             level_name: DEFAULT_LEVEL_NAME.to_string(),
             spawn_dimension: DEFAULT_SPAWN_DIMENSION.to_string(),
@@ -602,11 +604,11 @@ impl LevelData {
             world_version: WorldVersion::default(),
             level_version: MAXIMUM_SUPPORTED_LEVEL_VERSION,
             map_id: 0,
+            time: 0,
             // fields now in data/minecraft/*.dat
             game_rules: GameRuleRegistry::default(),
             world_gen_settings: WorldGenSettings::new(seed),
             day_time: 0,
-            game_time: 0,
             clear_weather_time: -1,
             wandering_trader_spawn_delay: data_files::DEFAULT_WANDERING_TRADER_SPAWN_DELAY,
             wandering_trader_spawn_chance: data_files::DEFAULT_WANDERING_TRADER_SPAWN_CHANCE,
@@ -632,6 +634,12 @@ impl LevelData {
         data.spawn_x = spawn_pos.0.x;
         data.spawn_z = spawn_pos.0.z;
         data
+    }
+
+    pub const fn enable_hardcore(&mut self) {
+        self.hardcore = true;
+        self.difficulty = Difficulty::Hard;
+        self.difficulty_locked = true;
     }
 
     pub const fn set_pos(&mut self, x: i32, z: i32) {

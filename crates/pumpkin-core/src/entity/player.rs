@@ -383,7 +383,7 @@ use crate::plugin::player::player_transfer::PlayerTransferEvent;
 use crate::plugin::server::packet::PacketSentEvent;
 use crate::plugin::world::chunk_send::ChunkSend;
 use crate::server::Server;
-use crate::world::{BlockBreakingProgress, World};
+use crate::world::{BlockBreakingProgress, World, chunker};
 use bytes::Bytes;
 
 use super::breath::BreathManager;
@@ -1743,10 +1743,14 @@ impl Player {
             return;
         }
 
-        let cylindrical = self.watched_section.load();
-        if let Ok(mut sender) = self.chunk_sender.lock() {
+        let cylindrical = {
+            let mut sender = self
+                .chunk_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             sender.reset();
-        }
+            self.watched_section.load()
+        };
 
         // Radial chunks are all of the chunks the player is theoretically viewing.
         // Given enough time, all of these chunks will be in memory.
@@ -1765,20 +1769,10 @@ impl Player {
         self.clean_up_chunk_tickets(&world.level);
 
         // Decrement the value of watched chunks
-        let mut chunks_to_clean = level.mark_chunks_as_not_watched(radial_chunks);
-        world.retain_active_raid_entity_chunks(&mut chunks_to_clean);
-        // Remove chunks with no watchers from the cache
-        if !chunks_to_clean.is_empty() {
-            world.remove_entities_in_chunks(&chunks_to_clean).await;
-            level.clean_entity_chunks(&chunks_to_clean);
-        }
-        // Remove left over entries from all possiblily loaded chunks
-        let mut cleaned_chunks = world.entity_chunks_to_clean();
-        world.retain_active_raid_entity_chunks(&mut cleaned_chunks);
-        if !cleaned_chunks.is_empty() {
-            world.remove_entities_in_chunks(&cleaned_chunks).await;
-            level.clean_entity_chunks(&cleaned_chunks);
-        }
+        let chunks_to_clean = level.mark_chunks_as_not_watched(radial_chunks);
+        self.clean_unwatched_chunks(&world, chunks_to_clean).await;
+        self.clean_unwatched_chunks(&world, world.entity_chunks_to_clean())
+            .await;
 
         debug!(
             "Removed player id {} from world {} ({} chunks remain cached)",
@@ -3622,6 +3616,10 @@ impl Player {
     #[expect(clippy::too_many_lines)]
     pub fn tick<'a>(&'a self, server: &'a Server) {
         use statistics::CustomStatistic;
+
+        if self.client.spawn_pending() {
+            return;
+        }
 
         if let ClientPlatform::Bedrock(client) = self.client.as_ref() {
             client.tick_network_latency(self);
@@ -5626,43 +5624,54 @@ impl Player {
         closest_entity
     }
 
+    async fn clean_unwatched_chunks(&self, world: &Arc<World>, chunks: Vec<Vector2<i32>>) {
+        // Cancelling a join must not interrupt an entity save after removal from the registry.
+        if self.client.spawn_pending() {
+            chunker::schedule_chunk_cleanup(world, chunks);
+        } else {
+            chunker::clean_unwatched_chunks(world, chunks).await;
+        }
+    }
+
     pub async fn unload_watched_chunks(&self, world: &Arc<World>) {
-        let radial_chunks = self.watched_section.load().all_chunks_within();
+        let radial_chunks = {
+            let _sender = self
+                .chunk_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.watched_section
+                .swap(Cylindrical::new(
+                    Vector2::new(0, 0),
+                    NonZero::new(1).unwrap_or(NonZero::<u8>::MIN),
+                ))
+                .all_chunks_within()
+        };
         let level = &world.level;
         let chunks_to_clean = level.mark_chunks_as_not_watched(radial_chunks);
-        Self::clean_entity_chunks_of(world, &chunks_to_clean).await;
+        self.clean_unwatched_chunks(world, chunks_to_clean.clone())
+            .await;
         for chunk in &chunks_to_clean {
             self.send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y))
                 .await;
         }
-
-        self.watched_section.store(Cylindrical::new(
-            Vector2::new(0, 0),
-            NonZero::new(1).unwrap_or(NonZero::<u8>::MIN),
-        ));
     }
 
     /// Gives up this player's hold on the chunks it watches in `world`, without awaiting.
-    /// Returns the chunks nobody watches any more, for [`Self::clean_entity_chunks_of`].
+    /// Returns the chunks nobody watches any more, for [`Self::clean_unwatched_chunks`].
     fn release_watched_chunks(&self, world: &Arc<World>) -> Vec<Vector2<i32>> {
-        let radial_chunks = self.watched_section.load().all_chunks_within();
-        let chunks_to_clean = world.level.mark_chunks_as_not_watched(radial_chunks);
-        self.watched_section.store(Cylindrical::new(
-            Vector2::new(0, 0),
-            NonZero::new(1).unwrap_or(NonZero::<u8>::MIN),
-        ));
-        chunks_to_clean
-    }
-
-    async fn clean_entity_chunks_of(world: &Arc<World>, chunks_to_clean: &[Vector2<i32>]) {
-        let mut entity_chunks_to_clean = chunks_to_clean.to_vec();
-        world.retain_active_raid_entity_chunks(&mut entity_chunks_to_clean);
-        if !entity_chunks_to_clean.is_empty() {
-            world
-                .remove_entities_in_chunks(&entity_chunks_to_clean)
-                .await;
-            world.level.clean_entity_chunks(&entity_chunks_to_clean);
-        }
+        let radial_chunks = {
+            let _sender = self
+                .chunk_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.watched_section
+                .swap(Cylindrical::new(
+                    Vector2::new(0, 0),
+                    NonZero::new(1).unwrap_or(NonZero::<u8>::MIN),
+                ))
+                .all_chunks_within()
+        };
+        world.level.mark_chunks_as_not_watched(radial_chunks)
     }
 
     /// Moves the player to another world with an unknown teleport cause. A `None`
@@ -5984,6 +5993,7 @@ impl Player {
                 if confirms_teleport {
                     self.is_changing_dimension.store(true, Ordering::Relaxed);
                 }
+                let transfer = self.client.java().map(|client| client.world_transfers.token());
                 let released_chunks = self.release_watched_chunks(&current_world);
                 // A client older than 1.16 keeps its level between two worlds of one dimension.
                 for chunk in &released_chunks {
@@ -6071,6 +6081,7 @@ impl Player {
 
                 // Registered after positioning, so spawns carry the new position.
                 new_world.add_arriving_player(&player);
+                drop(transfer);
 
                 self.send_abilities_update();
 
@@ -6082,7 +6093,8 @@ impl Player {
 
                 new_world.send_world_info(&player);
                 // The player has arrived: the old world's entity chunks can be cleaned now.
-                Self::clean_entity_chunks_of(&current_world, &released_chunks).await;
+                self.clean_unwatched_chunks(&current_world, released_chunks.clone())
+                    .await;
                 server.tick_rate_manager.update_joining_player(&player).await;
                 // A later teleport or change of world decides where the player ends up.
                 let superseded = || self.chunk_send_epoch.load(Ordering::Relaxed) != epoch;
@@ -6766,6 +6778,9 @@ impl Player {
         source: Option<&dyn crate::entity::EntityBase>,
         cause: Option<&dyn crate::entity::EntityBase>,
     ) -> bool {
+        if self.client.spawn_pending() {
+            return false;
+        }
         if self
             .abilities
             .lock()
@@ -9807,7 +9822,9 @@ impl EntityBase for Player {
 
     fn is_pushable(&self) -> bool {
         // Creative players get pushed too.
-        !self.is_spectator() && self.living_entity.can_be_pushed(self.on_climbable())
+        !self.client.spawn_pending()
+            && !self.is_spectator()
+            && self.living_entity.can_be_pushed(self.on_climbable())
     }
 
     fn get_name(&self) -> TextComponent {
