@@ -122,14 +122,18 @@ pub fn parse_dialog_nbt(bytes: &[u8]) -> Result<NbtCompound, String> {
             bytes.len()
         ));
     }
-    let mut rest = bytes;
+    // The reader takes the end of the data as the end of a compound. A byte that is no tag
+    // after the data is only left over when every compound closed itself.
+    let mut closed = bytes.to_vec();
+    closed.push(0xFF);
+    let mut rest = closed.as_slice();
     let tag = rest
         .get_nbt_borrowed(&CURRENT_MC_VERSION)
         .map_err(|error| format!("broken dialog NBT: {error}"))?;
     let Some(NbtTag::Compound(compound)) = tag else {
         return Err("dialog NBT is not a compound".to_string());
     };
-    if !rest.is_empty() {
+    if rest != [0xFF] {
         return Err("broken dialog NBT: bytes after the compound".to_string());
     }
     if compound.get_string("type").is_none() {
