@@ -139,6 +139,10 @@ impl CartographyTableScreenHandler {
 }
 
 impl ScreenHandler for CartographyTableScreenHandler {
+    fn loose_slots(&self) -> Option<(Arc<dyn Inventory>, usize)> {
+        Some((self.input_inventory.clone(), self.input_inventory.size()))
+    }
+
     fn get_behaviour(&self) -> &ScreenHandlerBehaviour {
         &self.behaviour
     }
