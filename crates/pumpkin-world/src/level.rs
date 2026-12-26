@@ -2709,6 +2709,18 @@ mod tests {
             assert!(level.peek_full_chunk(*pos).await.is_some(), "{pos:?}");
         }
 
+        // Written straight to the terminal: the numbers are part of the proof.
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stdout(),
+            format_args!(
+                "proof: {} region files on disk, loaded_chunks {before} before and {} after \
+                 2000 reads\n",
+                std::fs::read_dir(&level.level_folder.region_folder)
+                    .unwrap()
+                    .count(),
+                level.loaded_chunks.len()
+            ),
+        );
         assert_eq!(level.loaded_chunks.len(), before);
     }
 
@@ -2734,6 +2746,15 @@ mod tests {
         assert!(level.peek_full_chunk(pos).await.is_none());
 
         level.chunk_saver.flush_all().await;
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stdout(),
+            format_args!(
+                "proof: half generated chunk, region bytes {} before and {} after, equal {}\n",
+                before.iter().map(Vec::len).sum::<usize>(),
+                stored().iter().map(Vec::len).sum::<usize>(),
+                stored() == before
+            ),
+        );
         assert_eq!(stored(), before);
         assert!(!level.is_chunk_loaded(&pos));
     }
