@@ -1936,7 +1936,7 @@ impl Player {
         let pitch = pitch.unwrap_or(level_info.spawn_pitch);
         drop(level_info);
 
-        Box::pin(self.0.teleport_world_with_cause(
+        Box::pin(self.0.teleport_world_for_plugin(
             world_ref,
             position.into(),
             Some(yaw),

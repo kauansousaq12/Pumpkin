@@ -5730,7 +5730,7 @@ impl Player {
         if let Some(player_arc) = self.world().get_player_by_uuid(self.gameprofile.id) {
             self.spawn_task(async move {
                 player_arc
-                    .teleport_world_with_vehicle(
+                    .change_world_between_points(
                         TeleportTransition::absolute(new_world, position, yaw, pitch),
                         cause,
                         Some(vehicle_id),
@@ -5738,6 +5738,41 @@ impl Player {
                     .await;
             });
         }
+    }
+
+    /// [`Self::teleport_world_with_vehicle`] for a task of its own. Between the two worlds the
+    /// player is in neither list, so no save point may fall inside.
+    pub(crate) async fn change_world_between_points(
+        self: &Arc<Self>,
+        transition: TeleportTransition,
+        cause: TeleportCause,
+        mount_vehicle_id: Option<i32>,
+    ) -> bool {
+        let server = self.world().server.upgrade();
+        let _between = match &server {
+            Some(server) => Some(server.save_points.between_points().await),
+            None => None,
+        };
+        self.teleport_world_with_vehicle(transition, cause, mount_vehicle_id)
+            .await
+    }
+
+    /// [`Self::teleport_world_with_cause`] for a plugin, which may be calling from a save
+    /// point's own event: it takes the gate only when no point holds or waits for it.
+    pub async fn teleport_world_for_plugin(
+        self: &Arc<Self>,
+        new_world: Arc<World>,
+        position: Vector3<f64>,
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+        cause: TeleportCause,
+    ) -> bool {
+        let server = self.world().server.upgrade();
+        let _between = server
+            .as_ref()
+            .and_then(|server| server.save_points.try_between_points());
+        self.teleport_world_with_cause(new_world, position, yaw, pitch, cause)
+            .await
     }
 
     pub(crate) fn on_inside_end_portal(&self, block: &Block) {
@@ -5842,7 +5877,7 @@ impl Player {
                     );
                 } else {
                     player
-                        .teleport_world_with_vehicle(transition, TeleportCause::EndPortal, None)
+                        .change_world_between_points(transition, TeleportCause::EndPortal, None)
                         .await;
                 }
             }
@@ -7160,6 +7195,11 @@ impl Player {
 
     pub async fn respawn(self: &Arc<Self>) {
         self.reset_mining();
+        // Not waited for: a plugin may ask from inside a save point's event.
+        let server = self.world().server.upgrade();
+        let _between = server
+            .as_ref()
+            .and_then(|server| server.save_points.try_between_points());
         self.world().respawn_player(self, false).await;
         // The client rebuilt its attribute state on respawn, so send the held
         // weapon modifiers again.
@@ -9731,7 +9771,11 @@ impl EntityBase for Player {
             // No task on a closed connection, so the player stays where it is.
             self.spawn_task(async move {
                 player_arc
-                    .teleport_world_with_cause(world, position, yaw, pitch, cause)
+                    .change_world_between_points(
+                        TeleportTransition::absolute(world, position, yaw, pitch),
+                        cause,
+                        None,
+                    )
                     .await;
             })
             .map(|_| position)
