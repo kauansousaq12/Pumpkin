@@ -14803,6 +14803,12 @@ interface player {
         set-invulnerable: func(invulnerable: bool);
         /// Returns the player's inventory handle for managing main storage, armor, and equipment.
         get-inventory: func() -> player-inventory;
+        /// Everything the player carries, read in one go: the inventory by slot, and what the open
+        /// window holds that goes back to the player when it closes (cursor, crafting grid, anvil,
+        /// enchanting, trading inputs and the like). Chests, furnaces and other blocks that keep
+        /// their items, and result slots, are not in it. An error while a click is being handled:
+        /// ask again later.
+        get-carried-items: func() -> result<tuple<list<option<item-stack>>, list<item-stack>>, string>;
         /// Returns the player's ender chest inventory handle.
         get-ender-chest: func() -> inventory;
         /// Returns the index of the currently selected hotbar slot (0-8).

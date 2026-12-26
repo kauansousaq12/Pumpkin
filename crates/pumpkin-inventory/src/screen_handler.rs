@@ -409,6 +409,24 @@ pub trait ScreenHandler: Send + Sync {
         self.default_on_closed(player);
     }
 
+    /// The inventory and how many of its first slots hold what the player put in the window
+    /// and gets back when it closes. `None` when every slot is kept by a block, an entity or a
+    /// plugin, or only shows a result.
+    fn loose_slots(&self) -> Option<(Arc<dyn Inventory>, usize)> {
+        None
+    }
+
+    /// The stacks in [`Self::loose_slots`], without the empty ones.
+    fn loose_stacks(&self) -> Vec<ItemStack> {
+        let Some((inventory, slots)) = self.loose_slots() else {
+            return Vec::new();
+        };
+        (0..slots)
+            .map(|slot| inventory.get_stack(slot))
+            .filter(|stack| !stack.is_empty())
+            .collect()
+    }
+
     /// Default close behavior - drops the cursor item.
     fn default_on_closed(&mut self, player: &dyn InventoryPlayer) {
         let behaviour = self.get_behaviour_mut();
