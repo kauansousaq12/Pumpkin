@@ -8,6 +8,7 @@ use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
 use uuid::Uuid;
 
+use crate::entity::area_effect_cloud::AreaEffectCloudEntity;
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase};
 use crate::world::World;
@@ -109,11 +110,19 @@ impl EntityReference {
     }
 }
 
-/// Who shot or threw `direct`, for events. `None` if it is not a projectile or has no owner.
+/// Who shot or threw `direct`, for events. `None` if it is neither a projectile nor a lingering
+/// cloud, or has no owner.
 /// The owner does not need to be online or loaded.
 #[must_use]
 pub fn shooter_uuid(direct: Option<&dyn EntityBase>) -> Option<Uuid> {
-    direct?.get_projectile_owner()?.owner.uuid()
+    let direct = direct?;
+    direct.get_projectile_owner().map_or_else(
+        || {
+            let cloud = direct.cast_any().downcast_ref::<AreaEffectCloudEntity>()?;
+            cloud.owner.uuid()
+        },
+        |projectile| projectile.owner.uuid(),
+    )
 }
 
 /// State every projectile shares: who shot it, whether it has cleared them and whether the
@@ -138,6 +147,12 @@ impl ProjectileOwner {
             has_been_shot: AtomicBool::new(false),
             last_deflected_by: AtomicCell::new(None),
         }
+    }
+
+    /// Who shot or threw it, online or not.
+    #[must_use]
+    pub fn uuid(&self) -> Option<Uuid> {
+        self.owner.uuid()
     }
 
     #[must_use]

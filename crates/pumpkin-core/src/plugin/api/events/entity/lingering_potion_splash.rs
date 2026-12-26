@@ -12,6 +12,8 @@ pub struct LingeringPotionSplashEvent {
     pub location: BlockPos,
     /// Potion item name.
     pub potion_item: String,
+    /// Who threw the potion. `None` for a dispenser, a creeper's cloud and the like.
+    pub shooter_uuid: Option<uuid::Uuid>,
 }
 
 impl LingeringPotionSplashEvent {
@@ -21,6 +23,7 @@ impl LingeringPotionSplashEvent {
             entity_id,
             location,
             potion_item,
+            shooter_uuid: None,
             cancelled: false,
         }
     }
