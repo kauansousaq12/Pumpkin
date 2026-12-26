@@ -3446,6 +3446,7 @@ dependencies = [
 name = "pumpkin-wasm-host"
 version = "0.3.0+26.4.1-26.70"
 dependencies = [
+ "arc-swap",
  "bytes",
  "crossbeam",
  "ed25519-dalek",
