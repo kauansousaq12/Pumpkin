@@ -35,6 +35,21 @@ pub(crate) mod test_support {
     pub async fn server_at(
         folder: &std::path::Path,
     ) -> Result<Arc<Server>, pumpkin_world::world_info::WorldInfoError> {
+        configured_server(folder, |_| {}).await
+    }
+
+    /// [`server`] with `configure` applied to the advanced config.
+    pub async fn server_with(
+        folder: &tempfile::TempDir,
+        configure: impl FnOnce(&mut AdvancedConfiguration),
+    ) -> Result<Arc<Server>, pumpkin_world::world_info::WorldInfoError> {
+        configured_server(folder.path(), configure).await
+    }
+
+    async fn configured_server(
+        folder: &std::path::Path,
+        configure: impl FnOnce(&mut AdvancedConfiguration),
+    ) -> Result<Arc<Server>, pumpkin_world::world_info::WorldInfoError> {
         let basic_config = BasicConfiguration {
             default_level_name: folder.to_string_lossy().into_owned(),
             allow_nether: false,
@@ -47,6 +62,7 @@ pub(crate) mod test_support {
         advanced_config.networking.java.online_mode = false;
         advanced_config.networking.bedrock.enabled = false;
         advanced_config.networking.bedrock.authentication.enabled = false;
+        configure(&mut advanced_config);
         Server::new(
             basic_config,
             advanced_config,

@@ -7,6 +7,7 @@ use crate::world::World;
 /// An event that occurs when an entity interacts with a block.
 #[cancellable]
 #[derive(Event, Clone)]
+#[event(cancel_only)]
 pub struct EntityInteractEvent {
     /// The world the block is in.
     pub world: Arc<World>,

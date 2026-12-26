@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use super::{EVENT_HANDLERS, ErasedEventHandler, Event};
+use super::{
+    EVENT_HANDLERS, ErasedEventHandler, Event, EventKind, EventPriority, SavePointFinishedEvent,
+    SavePointStartedEvent,
+};
 use crate::{Context, Server, registry::LocalBoxFuture};
 
 /// Follows the save points of the server.
@@ -29,7 +32,7 @@ struct Finished<H>(Arc<H>);
 impl<H: SavePointHandler> ErasedEventHandler for Started<H> {
     fn handle_erased<'a>(&'a self, server: Server, event: &'a Event) -> LocalBoxFuture<'a, ()> {
         Box::pin(async move {
-            if let Ok(point) = event.get_save_point_started() {
+            if let Ok(point) = SavePointStartedEvent::get(event) {
                 self.0.started(server, point.number, point.nonce).await;
             }
         })
@@ -39,7 +42,7 @@ impl<H: SavePointHandler> ErasedEventHandler for Started<H> {
 impl<H: SavePointHandler> ErasedEventHandler for Finished<H> {
     fn handle_erased<'a>(&'a self, server: Server, event: &'a Event) -> LocalBoxFuture<'a, ()> {
         Box::pin(async move {
-            if let Ok(point) = event.get_save_point_finished() {
+            if let Ok(point) = SavePointFinishedEvent::get(event) {
                 self.0
                     .finished(server, point.number, point.nonce, point.error)
                     .await;
@@ -57,6 +60,11 @@ impl Context {
         let handler = Arc::new(handler);
         let started = EVENT_HANDLERS.register(Arc::new(Started(handler.clone())));
         let finished = EVENT_HANDLERS.register(Arc::new(Finished(handler)));
-        self.register_save_point_handler(started, finished);
+        for (id, event_type) in [
+            (started, SavePointStartedEvent::EVENT_TYPE),
+            (finished, SavePointFinishedEvent::EVENT_TYPE),
+        ] {
+            self.register_event(id, event_type, EventPriority::Normal, true);
+        }
     }
 }

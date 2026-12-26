@@ -2,6 +2,7 @@ use pumpkin_macros::Event;
 
 /// Fired once for every started save point, after it is on disk or has failed.
 #[derive(Event, Clone)]
+#[event(writeback = "selective")]
 pub struct SavePointFinishedEvent {
     pub number: u64,
     pub nonce: u64,

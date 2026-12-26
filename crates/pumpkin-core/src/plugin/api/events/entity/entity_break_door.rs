@@ -7,6 +7,7 @@ use crate::world::World;
 /// An event that occurs when an entity breaks a door.
 #[cancellable]
 #[derive(Event, Clone)]
+#[event(cancel_only)]
 pub struct EntityBreakDoorEvent {
     /// The world the block is in.
     pub world: Arc<World>,

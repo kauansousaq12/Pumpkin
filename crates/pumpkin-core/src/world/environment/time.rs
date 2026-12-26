@@ -108,19 +108,12 @@ impl LevelTime {
     #[must_use]
     pub fn for_dimension(dimension: &Dimension, level_data: &LevelData) -> Self {
         let mut level_time = Self::new();
-        // Vanilla shares the game time between dimensions. A world saved without it starts at
-        // the day time, which advanced alongside it, so stored timestamps stay in the past.
-        let world_age = if level_data.game_time > 0 {
-            level_data.game_time
-        } else {
-            level_data.day_time.max(0)
-        };
         let time_of_day = if *dimension == Dimension::OVERWORLD {
             level_data.day_time
         } else {
-            0
+            level_time.time_of_day
         };
-        level_time.load_from(time_of_day, world_age);
+        level_time.load_from(time_of_day, level_data.time);
         level_time
     }
 
@@ -351,23 +344,6 @@ pub fn calculate_celestial_angle(time_of_day: i64) -> f32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn world_age_continues_across_restarts_in_every_dimension() {
-        let mut level_data = LevelData::default(pumpkin_util::world_seed::Seed(0));
-        level_data.day_time = 50_000;
-
-        // A world saved without a game time must not go back to 0.
-        for dimension in [Dimension::OVERWORLD, Dimension::THE_NETHER] {
-            let age = LevelTime::for_dimension(&dimension, &level_data).world_age;
-            assert_eq!(age, 50_000);
-        }
-
-        level_data.game_time = 123;
-        let overworld = LevelTime::for_dimension(&Dimension::OVERWORLD, &level_data);
-        assert_eq!((overworld.time_of_day, overworld.world_age), (50_000, 123));
-        let nether = LevelTime::for_dimension(&Dimension::THE_NETHER, &level_data);
-        assert_eq!((nether.time_of_day, nether.world_age), (0, 123));
-    }
     use crate::world::time::ClockInstance;
 
     #[test]
@@ -402,6 +378,36 @@ mod tests {
         clock.set_paused(true);
         clock.tick();
         assert_eq!(clock.total_ticks, 4);
+    }
+
+    #[tokio::test]
+    async fn saved_game_time_survives_a_daylight_change() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use pumpkin_world::world_info::{WorldInfoReader, anvil::AnvilLevelInfo};
+
+        let folder = tempfile::tempdir()?;
+        let server = crate::entity::ai::test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let game_time = {
+            let mut clock = world
+                .level_time
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            clock.load_from(6000, 4_000_000_000);
+            clock.tick(false);
+            clock.set_time(18_000);
+            clock.query_gametime()
+        };
+        server.save_world_info()?;
+        let saved = AnvilLevelInfo.read_world_info(&server.basic_config.get_world_path())?;
+        let overworld = LevelTime::for_dimension(&Dimension::OVERWORLD, &saved);
+        let nether = LevelTime::for_dimension(&Dimension::THE_NETHER, &saved);
+        assert_eq!(overworld.time_of_day, 18_000);
+        assert_eq!(overworld.world_age, game_time);
+        assert_eq!(nether.world_age, overworld.world_age);
+        assert_eq!(nether.time_of_day, 0);
+        server.shutdown().await;
+        Ok(())
     }
 
     #[test]
