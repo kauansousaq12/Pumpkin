@@ -33,6 +33,11 @@ pub struct PlayerInteractEvent {
 
     /// The block that was interacted with.
     pub block: &'static Block,
+
+    /// `true` only when the event comes from using the item in hand (eating, drawing a bow,
+    /// placing a boat). Then `block` is what the player looks at, and cancelling stops the item,
+    /// not the click on the block. A click on a block is announced apart, with `false`.
+    pub from_use_item: bool,
 }
 
 impl PlayerInteractEvent {
@@ -52,6 +57,7 @@ impl PlayerInteractEvent {
             clicked_pos,
             clicked_face,
             hand,
+            from_use_item: false,
             cancelled: false,
         }
     }

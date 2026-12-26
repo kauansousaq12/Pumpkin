@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use pumpkin_util::math::wrap_degrees;
 use pumpkin_util::version::JavaMinecraftVersion;
 
 impl JavaClient {
@@ -21,6 +22,14 @@ impl JavaClient {
             return;
         }
         self.update_sequence(use_item.sequence.0);
+        // Vanilla turns the player to the packet's rotation before using the item, so that
+        // nothing, plugins included, looks where the player looked before.
+        if self.version.load() >= JavaMinecraftVersion::V_1_21 {
+            player
+                .get_entity()
+                .set_rotation(wrap_degrees(use_item.yaw), wrap_degrees(use_item.pitch));
+        }
+        let (use_yaw, use_pitch) = player.rotation();
 
         let mut item_in_hand = inventory.get_stack_in_hand(hand);
 
@@ -38,15 +47,14 @@ impl JavaClient {
 
         let hit = player.world().clip(&pumpkin_world::clip::ClipContext::new(
             player.eye_position(),
-            player.eye_position().add(
-                &(Vector3::rotation_vector(f64::from(use_item.pitch), f64::from(use_item.yaw))
-                    * 4.5),
-            ),
+            player
+                .eye_position()
+                .add(&(Vector3::rotation_vector(f64::from(use_pitch), f64::from(use_yaw)) * 4.5)),
             pumpkin_world::clip::ClipBlock::Outline,
             pumpkin_world::clip::ClipFluid::None,
         ));
 
-        let event = if hit.is_miss {
+        let mut event = if hit.is_miss {
             PlayerInteractEvent::new(
                 player,
                 InteractAction::RightClickAir,
@@ -66,18 +74,15 @@ impl JavaClient {
                 hand,
             )
         };
+        event.from_use_item = true;
         let stack_for_use = item_in_hand.clone();
-        let (use_yaw, use_pitch) = if self.version.load() >= JavaMinecraftVersion::V_1_21 {
-            (use_item.yaw, use_item.pitch)
-        } else {
-            player.rotation()
-        };
-        Self::prepare_hand_item_for_use(player, hand, &mut item_in_hand);
 
         send_cancellable_blocking! {{
             server;
             event;
             'after: {
+                // Arms, eats or swaps armor: none of it happens when the event is cancelled.
+                Self::prepare_hand_item_for_use(player, hand, &mut item_in_hand);
                 server
                     .item_registry
                     .on_use_with_rotation(&stack_for_use, player, use_yaw, use_pitch, hand);
@@ -176,5 +181,257 @@ impl JavaClient {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .send_content_updates();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use pumpkin_data::{
+        Block, BlockDirection, dimension::Dimension, item::Item, item_stack::ItemStack,
+    };
+    use pumpkin_inventory::Inventory;
+    use pumpkin_protocol::{
+        VarInt,
+        java::server::play::{SUseItem, SUseItemOn},
+    };
+    use pumpkin_util::{
+        Hand,
+        math::{position::BlockPos, vector2::Vector2, vector3::Vector3},
+    };
+    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
+    use crate::entity::{EntityBase, ai::test_support};
+    use crate::plugin::api::events::player::player_interact_event::{
+        InteractAction, PlayerInteractEvent,
+    };
+    use crate::server::Server;
+
+    /// The rotation and the action every interaction is announced with.
+    #[derive(Default)]
+    struct Looks(Mutex<Vec<((f32, f32), bool)>>);
+
+    impl crate::plugin::EventRwHandler<PlayerInteractEvent> for Looks {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut PlayerInteractEvent,
+        ) -> crate::plugin::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0.lock().unwrap_or_else(PoisonError::into_inner).push((
+                    event.player.rotation(),
+                    event.action == InteractAction::RightClickBlock,
+                ));
+            })
+        }
+    }
+
+    /// Looks up, then uses `item` with a packet that looks straight down at `floor`.
+    /// Returns what the plugin saw and the item left in hand.
+    async fn use_looking_down(
+        item: &'static Item,
+        floor: &'static Block,
+        yaw: f32,
+        pitch: f32,
+    ) -> Result<(Vec<((f32, f32), bool)>, ItemStack), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        world.set_block_state(
+            &BlockPos::new(4, 63, 4),
+            floor.default_state.id,
+            BlockFlags::NOTIFY_LISTENERS,
+        );
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Turner")?;
+        player.set_client_loaded(true);
+        player.get_entity().set_pos(Vector3::new(4.5, 64.0, 4.5));
+        player.get_entity().set_rotation(0.0, -90.0);
+        player.inventory.set_held_item(ItemStack::new(1, item));
+        let looks = Arc::new(Looks::default());
+        server.plugin_manager.register_blocking(
+            Arc::clone(&looks),
+            crate::plugin::EventPriority::Normal,
+            None,
+        );
+
+        let client = player.client.java().ok_or("expected Java client")?;
+        let use_item = SUseItem {
+            hand: VarInt(i32::from(Hand::Right.packet_id())),
+            sequence: VarInt(1),
+            yaw,
+            pitch,
+        };
+        client.handle_use_item(&player, &use_item, &server);
+
+        let seen = std::mem::take(&mut *looks.0.lock().unwrap_or_else(PoisonError::into_inner));
+        let held = player.inventory.held_item();
+        world.level.shutdown().await;
+        Ok((seen, held))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_sent_only_with_the_use_is_seen_by_the_plugin_and_the_item()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (item, floor) in [
+            (&Item::OAK_BOAT, &Block::STONE),
+            (&Item::WATER_BUCKET, &Block::STONE),
+            (&Item::PIG_SPAWN_EGG, &Block::WATER),
+        ] {
+            // A full turn and a half and a pitch past the vertical are brought into range.
+            let (seen, held) = use_looking_down(item, floor, 540.0, 100.0).await?;
+            assert_eq!(
+                seen.first(),
+                Some(&((-180.0, 90.0), floor != &Block::WATER))
+            );
+            assert!(
+                held.is_empty() || held.item != item,
+                "{} was not used",
+                item.registry_key
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotation_that_is_not_a_number_uses_nothing() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (yaw, pitch) in [(f32::NAN, 90.0), (0.0, f32::INFINITY)] {
+            let (seen, held) =
+                use_looking_down(&Item::WATER_BUCKET, &Block::STONE, yaw, pitch).await?;
+            assert!(seen.is_empty());
+            assert_eq!(held.item, &Item::WATER_BUCKET);
+        }
+        Ok(())
+    }
+
+    /// What each interaction says about itself; cancels the ones `cancel` picks.
+    struct Sources {
+        seen: Mutex<Vec<(bool, InteractAction)>>,
+        cancel: Option<bool>,
+    }
+
+    impl crate::plugin::EventRwHandler<PlayerInteractEvent> for Sources {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut PlayerInteractEvent,
+        ) -> crate::plugin::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((event.from_use_item, event.action));
+                event.cancelled = self.cancel == Some(event.from_use_item);
+            })
+        }
+    }
+
+    /// Clicks the floor block when `on_block`, then uses `item`, looking at `pitch`.
+    /// Returns what the plugin saw and whether the item ended up being drawn or raised.
+    async fn click_then_use(
+        item: &'static Item,
+        on_block: bool,
+        pitch: f32,
+        cancel: Option<bool>,
+    ) -> Result<(Vec<(bool, InteractAction)>, bool), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(2, 2), ChunkData::empty_sync(2, 2));
+        // Away from spawn, where a player who is not an operator may click blocks.
+        let floor = BlockPos::new(40, 63, 40);
+        world.set_block_state(
+            &floor,
+            Block::STONE.default_state.id,
+            BlockFlags::NOTIFY_LISTENERS,
+        );
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Clicker")?;
+        player.set_client_loaded(true);
+        player.get_entity().set_pos(Vector3::new(40.5, 64.0, 40.5));
+        player.inventory.set_held_item(ItemStack::new(1, item));
+        player
+            .inventory
+            .set_stack(9, ItemStack::new(1, &Item::ARROW));
+        let sources = Arc::new(Sources {
+            seen: Mutex::default(),
+            cancel,
+        });
+        server.plugin_manager.register_blocking(
+            Arc::clone(&sources),
+            crate::plugin::EventPriority::Normal,
+            None,
+        );
+
+        let client = player.client.java().ok_or("expected Java client")?;
+        let hand = VarInt(i32::from(Hand::Right.packet_id()));
+        if on_block {
+            let click = SUseItemOn {
+                hand,
+                position: floor,
+                face: VarInt(i32::from(BlockDirection::Up.to_index())),
+                cursor_pos: Vector3::new(0.5, 1.0, 0.5),
+                inside_block: false,
+                is_against_world_border: false,
+                sequence: VarInt(1),
+            };
+            client.handle_use_item_on(&player, &click, &server)?;
+        }
+        let use_item = SUseItem {
+            hand,
+            sequence: VarInt(2),
+            yaw: 0.0,
+            pitch,
+        };
+        client.handle_use_item(&player, &use_item, &server);
+
+        let seen =
+            std::mem::take(&mut *sources.seen.lock().unwrap_or_else(PoisonError::into_inner));
+        let drawn = player
+            .living_entity
+            .active_hand
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        world.level.shutdown().await;
+        Ok((seen, drawn))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_event_says_whether_it_comes_from_using_the_item()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (seen, _) = click_then_use(&Item::SHIELD, true, 90.0, None).await?;
+        assert!(
+            seen == [
+                (false, InteractAction::RightClickBlock),
+                (true, InteractAction::RightClickBlock),
+            ]
+        );
+        let (seen, _) = click_then_use(&Item::SHIELD, false, -90.0, None).await?;
+        assert!(seen == [(true, InteractAction::RightClickAir)]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_of_the_two_clicks_is_cancelled_on_its_own()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for item in [&Item::SHIELD, &Item::BOW] {
+            for (on_block, pitch) in [(true, 90.0), (false, -90.0)] {
+                // Cancelling the click on the block leaves the item usable.
+                let (seen, drawn) = click_then_use(item, on_block, pitch, Some(false)).await?;
+                assert_eq!(seen.len(), 1 + usize::from(on_block));
+                assert!(drawn, "{} {on_block}", item.registry_key);
+                let (_, drawn) = click_then_use(item, on_block, pitch, Some(true)).await?;
+                assert!(!drawn, "{} {on_block}", item.registry_key);
+            }
+        }
+        Ok(())
     }
 }
