@@ -16,8 +16,15 @@ impl JavaClient {
             .as_ref()
             .map(|p| Arc::clone(p) as Arc<dyn EntityBase>)
             .or_else(|| world.get_entity_or_part(entity_id.0));
-        // Vanilla ignores a target that is gone, like a cart broken by the previous hit.
+        // Vanilla ignores a target that is gone, like a cart broken by the previous hit. An id a
+        // plugin made up only exists on the client, so the plugin is the one to tell.
         let Some(target) = target else {
+            if entity_id.0 >= super::FIRST_PLUGIN_ENTITY_ID {
+                server.plugin_manager.fire_blocking(
+                    server,
+                    PlayerInteractUnknownEntityEvent::new(player, entity_id.0, ActionType::Attack),
+                );
+            }
             return;
         };
         // TODO: vanilla `handleAttack` ignores targets outside the world border and
