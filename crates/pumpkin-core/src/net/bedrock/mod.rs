@@ -1641,7 +1641,10 @@ impl BedrockClient {
         self.close().await;
         self.await_tasks().await;
         // Leaving changes the world and the player's data, so not during a copy.
-        let _between = server.save_points.between_points().await;
+        let _between = server
+            .save_points
+            .between_points(format!("{} leaving", player.gameprofile.name))
+            .await;
         player.remove().await;
         player.save_on_disconnect(server).await;
         server.remove_player(player);

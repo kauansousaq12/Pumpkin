@@ -11,7 +11,7 @@
 //! middle of a write can still leave part of a point on disk.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Cursor,
     io::Write,
     path::{Path, PathBuf},
@@ -74,6 +74,8 @@ pub struct SavePoints {
     confirm_timeout: Duration,
     /// Held for writing while a point copies the world.
     world_gate: tokio::sync::RwLock<()>,
+    /// Who holds `world_gate` for reading, to name them when a point is kept waiting.
+    holders: Mutex<Holders>,
     /// Cancelled by the ticker when it exits.
     pub(crate) ticker_stopped: CancellationToken,
 }
@@ -85,6 +87,32 @@ pub enum PointGate<'a> {
     Wait,
     /// For a caller that may be running inside the point's own event: waiting would deadlock.
     Try { plugin: Option<&'a str> },
+}
+
+/// A point that waits longer than this for the world says who has it.
+const SLOW_GATE: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Holders {
+    next: u64,
+    named: BTreeMap<u64, String>,
+}
+
+/// Keeps points off while it lives, and keeps its holder's name on the list until then.
+pub struct Between<'a> {
+    holders: &'a Mutex<Holders>,
+    id: u64,
+    _gate: tokio::sync::RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for Between<'_> {
+    fn drop(&mut self) {
+        self.holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .named
+            .remove(&self.id);
+    }
 }
 
 struct Point {
@@ -321,6 +349,7 @@ impl SavePoints {
             confirmed: Notify::new(),
             confirm_timeout,
             world_gate: tokio::sync::RwLock::new(()),
+            holders: Mutex::default(),
             ticker_stopped: CancellationToken::new(),
         }
     }
@@ -333,20 +362,55 @@ impl SavePoints {
 
     /// Waits for a copy in progress. Work that changes the world outside the tick holds this
     /// while it runs, so it cannot fall in the middle of a point.
-    pub async fn between_points(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
-        self.world_gate.read().await
+    pub async fn between_points(&self, who: impl Into<String>) -> Between<'_> {
+        let gate = self.world_gate.read().await;
+        self.hold(gate, who.into())
+    }
+
+    fn hold<'a>(&'a self, gate: tokio::sync::RwLockReadGuard<'a, ()>, who: String) -> Between<'a> {
+        let mut holders = self
+            .holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = holders.next;
+        holders.next += 1;
+        holders.named.insert(id, who);
+        Between {
+            holders: &self.holders,
+            id,
+            _gate: gate,
+        }
+    }
+
+    /// Takes the world for a point, warning once if someone keeps it for too long.
+    async fn stop_world(&self, number: u64) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        // Pinned, so the warning does not lose the point its place in the queue.
+        let mut gate = std::pin::pin!(self.world_gate.write());
+        if let Ok(stopped) = tokio::time::timeout(SLOW_GATE, gate.as_mut()).await {
+            return stopped;
+        }
+        let names: Vec<String> = self
+            .holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .named
+            .values()
+            .cloned()
+            .collect();
+        warn!(
+            "Save point {number} has waited {SLOW_GATE:?} for the world, held by: {}",
+            names.join(", ")
+        );
+        gate.await
     }
 
     /// Holds points off while `player` is between two worlds, in neither player list.
-    pub async fn hold_for_move(
-        &self,
-        gate: PointGate<'_>,
-        player: &str,
-    ) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+    pub async fn hold_for_move(&self, gate: PointGate<'_>, player: &str) -> Option<Between<'_>> {
+        let who = format!("{player} changing worlds");
         match gate {
-            PointGate::Wait => Some(self.between_points().await),
+            PointGate::Wait => Some(self.between_points(who).await),
             PointGate::Try { plugin } => {
-                let held = self.try_between_points();
+                let held = self.try_between_points(who);
                 if held.is_none() {
                     self.warn_unprotected_move(player, plugin.unwrap_or("?"));
                 }
@@ -373,8 +437,9 @@ impl SavePoints {
 
     /// The same without waiting, for code that may be running inside the point's own event and
     /// would wait for itself. `None` while a point copies or waits to.
-    pub fn try_between_points(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
-        self.world_gate.try_read().ok()
+    pub fn try_between_points(&self, who: impl Into<String>) -> Option<Between<'_>> {
+        let gate = self.world_gate.try_read().ok()?;
+        Some(self.hold(gate, who.into()))
     }
 
     /// Asks for a point and returns its number.
@@ -516,7 +581,7 @@ impl SavePoints {
             state.next += 1;
             state.next - 1
         };
-        let _stopped = server.save_points.world_gate.write().await;
+        let _stopped = server.save_points.stop_world(number).await;
         // Tells a failed point from a later one that reuses its number after a restart.
         let nonce = rand::random();
         let started = Instant::now();
@@ -710,6 +775,7 @@ mod tests {
     use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
     use pumpkin_world::chunk::ChunkData;
     use std::sync::atomic::Ordering;
+    use tracing::instrument::WithSubscriber;
 
     const CHILD: &str = "PUMPKIN_SAVE_POINT_CHILD";
     const CHUNK: Vector2<i32> = Vector2::new(0, 0);
@@ -1398,12 +1464,76 @@ mod tests {
             if turn % 2 == 0 {
                 tokio::task::yield_now().await;
             }
-            let between = server.save_points.between_points().await;
+            let between = server.save_points.between_points("Leaver").await;
             player.remove().await;
             drop(between);
             moving.await?;
             assert_eq!(lists_holding(&server, player.gameprofile.id), 0, "{turn}");
         }
+        Ok(())
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_point_kept_waiting_names_the_holder_once_and_still_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, _first, _second, _census) = two_worlds(&folder).await?;
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+
+        let held = server
+            .save_points
+            .between_points("Slowpoke changing worlds")
+            .await;
+        let gone = server.save_points.between_points("Gone").await;
+        drop(gone);
+        server.save_points.request();
+        let release = async {
+            tokio::time::sleep(SLOW_GATE * 2 + Duration::from_millis(500)).await;
+            drop(held);
+        };
+        let point = SavePoints::copy(&server).with_subscriber(subscriber);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(point, release)
+        })
+        .await?;
+
+        let text = String::from_utf8(
+            log.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )?;
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("has waited"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{text}");
+        assert!(
+            warnings[0].ends_with("held by: Slowpoke changing worlds"),
+            "{text}"
+        );
         Ok(())
     }
 
