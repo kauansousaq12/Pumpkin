@@ -88,7 +88,7 @@ impl JavaClient {
         vehicle.check_fall_damage(vehicle.as_ref(), pos.y - old_y, packet.on_ground);
 
         let world = player.world();
-        self.update_vehicle_floating(server, &world, vehicle.as_ref());
+        self.update_vehicle_floating(server, &world, vehicle.as_ref(), pos.y - old_y);
 
         let vehicle_pos = pos.to_block_pos();
         let check_below = BlockPos::new(vehicle_pos.0.x, vehicle_pos.0.y - 1, vehicle_pos.0.z);
@@ -152,6 +152,7 @@ impl JavaClient {
         server: &Server,
         world: &World,
         vehicle: &dyn crate::entity::EntityBase,
+        rise: f64,
     ) {
         let allow_flight = server
             .management_hub
@@ -159,7 +160,9 @@ impl JavaClient {
             .allow_flight
             .load(Ordering::Relaxed);
         let vehicle_entity = vehicle.get_entity();
-        let floating = !allow_flight
+        // Vanilla `yDist >= -0.03125`: a vehicle going down is falling, not floating.
+        let floating = rise >= -0.03125
+            && !allow_flight
             && !vehicle.is_flying_vehicle()
             && !vehicle_entity.has_no_gravity()
             && world.no_blocks_around(vehicle, vehicle_entity.bounding_box.load());
