@@ -159,7 +159,7 @@ impl MoveWindow {
 pub fn collided(requested: Vector3<f64>, allowed: Vector3<f64>) -> bool {
     let mut difference = requested - allowed;
     // Vanilla forgives half a block of height: steps and slabs.
-    if difference.y > -0.5 && difference.y < 0.5 {
+    if difference.y.abs() <= 0.5 + 1.0e-9 {
         difference.y = 0.0;
     }
     difference.length_squared() > COLLIDED_SQ
@@ -268,6 +268,15 @@ mod tests {
         window.add(start, 0.0, 9.0);
         window.add(start + Duration::from_millis(100), 1.0, 30.0);
         assert_eq!(window.add(start + Duration::from_secs(2), 30.0, 9.0), None);
+    }
+
+    #[test]
+    fn a_step_of_exactly_half_a_block_is_forgiven() {
+        // At the very edge of a slab the server may step up where the client has not yet.
+        let flat = Vector3::new(0.2, 0.0, 0.0);
+        assert!(!collided(flat, Vector3::new(0.2, 0.5, 0.0)));
+        assert!(!collided(flat, Vector3::new(0.2, -0.5, 0.0)));
+        assert!(collided(flat, Vector3::new(0.2, 0.6, 0.0)));
     }
 
     #[test]
