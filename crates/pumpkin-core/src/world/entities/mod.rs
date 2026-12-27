@@ -4,3 +4,5 @@ pub mod entity_islands;
 pub mod entity_tracker;
 mod items;
 mod query;
+#[cfg(test)]
+mod entity_churn_bench;
