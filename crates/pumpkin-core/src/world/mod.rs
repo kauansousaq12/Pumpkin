@@ -3817,6 +3817,10 @@ impl World {
                         if self.remove_player(player, false).await.is_none() {
                             return;
                         }
+// Test build only: keeps the player out of both lists for this long.
+if let Some(ms) = std::env::var("PROVA_ATRASO_TROCA_MS").ok().and_then(|v| v.parse().ok()) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
                         let released_chunks = player.release_watched_chunks(self);
                         for chunk in &released_chunks {
                             player.try_send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y));

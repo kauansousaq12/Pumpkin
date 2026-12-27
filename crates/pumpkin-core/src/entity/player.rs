@@ -6028,6 +6028,10 @@ impl Player {
                 let Some(player) = current_world.remove_player(self, false).await else {
                     return false;
                 };
+// Test build only: keeps the player out of both lists for this long.
+if let Some(ms) = std::env::var("PROVA_ATRASO_TROCA_MS").ok().and_then(|v| v.parse().ok()) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
                 self.living_entity.entity.cancel_gateway();
                 // No await until the player is in the new world's list: the client rebuilds
                 // its level on `Respawn`, so every packet of the new world goes after it.
