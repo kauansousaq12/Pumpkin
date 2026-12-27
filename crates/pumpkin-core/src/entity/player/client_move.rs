@@ -18,7 +18,7 @@ use pumpkin_util::math::{position::BlockPos, vector3::Vector3, wrap_degrees};
 use pumpkin_util::text::TextComponent;
 use tracing::info;
 
-use crate::entity::{EntityBase, MoverType};
+use crate::entity::{Entity, EntityBase, MoverType};
 use crate::net::{ClientPlatform, DisconnectReason};
 use crate::plugin::player::player_input::PlayerInputEvent;
 use crate::plugin::player::player_move::PlayerMoveEvent;
@@ -26,7 +26,7 @@ use crate::plugin::player::player_toggle_flight_event::PlayerToggleFlightEvent;
 use crate::plugin::player::player_toggle_sneak_event::PlayerToggleSneakEvent;
 use crate::plugin::player::player_toggle_sprint_event::PlayerToggleSprintEvent;
 use crate::server::Server;
-use crate::world::chunker;
+use crate::world::{World, chunker};
 
 use super::Player;
 use super::move_check;
@@ -48,6 +48,45 @@ pub enum ClientMoveOutcome {
     Applied,
     Rejected,
     Ignored,
+}
+
+/// What the server's blocks say about a move a client claims.
+pub(crate) enum CheckedPath {
+    Clear,
+    /// An absent chunk reads as air: nothing to judge the path with.
+    Unloaded,
+    /// How far the collision lets the entity go.
+    Blocked(Vector3<f64>),
+}
+
+/// Checks `delta` for `entity`, the player or the vehicle they drive.
+pub(crate) fn check_path(
+    world: &World,
+    entity: &Entity,
+    caller: &dyn EntityBase,
+    delta: Vector3<f64>,
+) -> CheckedPath {
+    let old_box = entity.bounding_box.load();
+    let path = old_box.stretch(delta).expand_all(1.0);
+    let (min, max) = (path.min_block_pos(), path.max_block_pos());
+    if !world.has_chunks_at(min.0.x, min.0.z, max.0.x, max.0.z) {
+        return CheckedPath::Unloaded;
+    }
+    let allowed = entity.collided_movement(delta, caller);
+    let into_block = || {
+        let old = old_box.expand_all(-1.0e-5);
+        let new = old_box.shift(delta).expand_all(-1.0e-5);
+        world
+            .get_block_collisions(new, caller)
+            .0
+            .iter()
+            .any(|block| !block.intersects(&old))
+    };
+    if move_check::collided(delta, allowed) || into_block() {
+        CheckedPath::Blocked(allowed)
+    } else {
+        CheckedPath::Clear
+    }
 }
 
 impl Player {
@@ -426,33 +465,16 @@ impl Player {
             return correct.then(|| self.correct_move(requested, from));
         }
 
-        // An absent chunk reads as air: nothing to judge the path with.
-        let world = self.world();
-        let old_box = entity.bounding_box.load();
-        let delta = to - from;
-        let path = old_box.stretch(delta).expand_all(1.0);
-        let (min, max) = (path.min_block_pos(), path.max_block_pos());
-        if !world.has_chunks_at(min.0.x, min.0.z, max.0.x, max.0.z) {
-            return correct.then(|| self.correct_move(requested, from));
+        match check_path(&self.world(), entity, self, to - from) {
+            CheckedPath::Clear => None,
+            CheckedPath::Unloaded => correct.then(|| self.correct_move(requested, from)),
+            CheckedPath::Blocked(allowed) => {
+                self.report_bad_move(server, "through a block", from, to);
+                // To what the server's collision allows, so a block the client cannot see
+                // lets them slide instead of holding them.
+                correct.then(|| self.correct_move(requested, from + allowed))
+            }
         }
-
-        let allowed = entity.collided_movement(delta, self);
-        let into_block = || {
-            let old = old_box.expand_all(-1.0e-5);
-            let new = old_box.shift(delta).expand_all(-1.0e-5);
-            world
-                .get_block_collisions(new, self)
-                .0
-                .iter()
-                .any(|block| !block.intersects(&old))
-        };
-        if move_check::collided(delta, allowed) || into_block() {
-            self.report_bad_move(server, "through a block", from, to);
-            // To what the server's collision allows, so a block the client cannot see
-            // lets them slide instead of holding them.
-            return correct.then(|| self.correct_move(requested, from + allowed));
-        }
-        None
     }
 
     /// Puts the player at `position` and tells their client; the move goes no further.
@@ -525,7 +547,13 @@ impl Player {
         }
     }
 
-    fn report_bad_move(&self, server: &Server, rule: &str, from: Vector3<f64>, to: Vector3<f64>) {
+    pub(crate) fn report_bad_move(
+        &self,
+        server: &Server,
+        rule: &str,
+        from: Vector3<f64>,
+        to: Vector3<f64>,
+    ) {
         let (packets, count) = {
             let mut state = self
                 .move_check
