@@ -295,7 +295,7 @@ pub fn hit_target_or_deflect_self(
                     None,
                     projectile
                         .get_projectile_owner()
-                        .and_then(|owner| owner.uuid()),
+                        .and_then(owner::ProjectileOwner::uuid),
                     false,
                     Vector3::new(0.2, 0.2, 0.2),
                 )

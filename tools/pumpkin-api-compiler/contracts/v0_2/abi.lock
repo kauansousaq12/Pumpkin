@@ -288,5 +288,6 @@
   "raid-trigger",
   "lightning-strike",
   "save-point-finished",
-  "save-point-started"
+  "save-point-started",
+  "player-tracking"
 ]

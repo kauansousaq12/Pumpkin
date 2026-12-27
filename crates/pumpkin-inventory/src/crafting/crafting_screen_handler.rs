@@ -643,6 +643,10 @@ fn match_special_recipe(
             if first.item.id != second.item.id
                 || first.item_count != 1
                 || second.item_count != 1
+                // The result is a new item: a mark in `custom_data`, such as an expiry date,
+                // would be lost with the inputs.
+                || first.has_data_component(DataComponent::CustomData)
+                || second.has_data_component(DataComponent::CustomData)
                 || !first.has_data_component(DataComponent::MaxDamage)
                 || !second.has_data_component(DataComponent::MaxDamage)
                 || !first.has_data_component(DataComponent::Damage)
@@ -1873,5 +1877,36 @@ mod tests {
         assert_eq!(grid, 64);
         assert_eq!(source, 63);
         assert_eq!(grid + source, 63 + 64);
+    }
+
+    /// The repair recipe builds a new item, so whatever `custom_data` marked on the inputs, such as
+    /// an expiry date, would be gone: two temporary items would give a permanent one.
+    #[test]
+    fn repair_item_refuses_custom_data() {
+        let plain = || {
+            let mut stack = ItemStack::new(1, &Item::IRON_CHESTPLATE);
+            stack.set_damage(100);
+            stack
+        };
+        let marked = || {
+            let mut data = pumpkin_nbt::compound::NbtCompound::new();
+            data.put_long("expires", 1);
+            let mut stack = plain();
+            stack.set_data_component(pumpkin_data::data_component_impl::CustomDataImpl::new(data));
+            stack
+        };
+        // Slots 1 and 2 of the table. The 2x2 grid and the crafter use the same matching.
+        for (first, second, offered) in [
+            (plain(), plain(), true),
+            (marked(), marked(), false),
+            (marked(), plain(), false),
+            (plain(), marked(), false),
+        ] {
+            let (handler, _, _) = test_handler();
+            set_slot(&handler, 1, first);
+            set_slot(&handler, 2, second);
+            refresh_result(&handler);
+            assert_eq!(!grid_stack(&handler, 0).is_empty(), offered);
+        }
     }
 }

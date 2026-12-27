@@ -1337,3 +1337,86 @@ async fn topological_sort_skips_only_the_broken_plugin() {
         )]
     );
 }
+
+type Calls = Arc<SyncMutex<Vec<&'static str>>>;
+
+/// Records its label on each call, as a blocking or as a read-only handler.
+struct Recorder(&'static str, Calls);
+
+impl Recorder {
+    fn record(&self) {
+        self.1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.0);
+    }
+}
+
+impl EventRwHandler<ServerTickStartEvent> for Recorder {
+    fn handle<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        _event: &'a mut ServerTickStartEvent,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.record() })
+    }
+}
+
+impl EventRoHandler<ServerTickStartEvent> for Recorder {
+    fn handle<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        _event: &'a ServerTickStartEvent,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.record() })
+    }
+}
+
+#[test]
+fn handlers_run_from_lowest_to_highest_priority() {
+    let server = test_server(Arc::new(TestLoader::default()));
+    let manager = &server.plugin_manager;
+    let calls = Calls::default();
+    // Registered out of order on purpose, with two of the same priority.
+    for (blocking, nonblocking, priority) in [
+        ("normal-1", "ro-normal-1", EventPriority::Normal),
+        ("highest", "ro-highest", EventPriority::Highest),
+        ("lowest", "ro-lowest", EventPriority::Lowest),
+        ("normal-2", "ro-normal-2", EventPriority::Normal),
+        ("low", "ro-low", EventPriority::Low),
+        ("high", "ro-high", EventPriority::High),
+    ] {
+        manager.register_nonblocking::<ServerTickStartEvent, _>(
+            Arc::new(Recorder(nonblocking, calls.clone())),
+            priority.clone(),
+            None,
+        );
+        manager.register_blocking::<ServerTickStartEvent, _>(
+            Arc::new(Recorder(blocking, calls.clone())),
+            priority,
+            None,
+        );
+    }
+
+    server
+        .runtime
+        .block_on(manager.fire(&server, ServerTickStartEvent::new(1)));
+
+    assert_eq!(
+        *calls.lock().unwrap_or_else(PoisonError::into_inner),
+        [
+            "lowest",
+            "low",
+            "normal-1",
+            "normal-2",
+            "high",
+            "highest",
+            "ro-lowest",
+            "ro-low",
+            "ro-normal-1",
+            "ro-normal-2",
+            "ro-high",
+            "ro-highest",
+        ]
+    );
+}
