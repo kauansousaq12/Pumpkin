@@ -700,17 +700,18 @@ impl Mob for PandaEntity {
             .clone();
         let count = stack.item_count;
         let living = &self.mob_entity.living_entity;
-        if !living.pickup(item.get_entity(), u32::from(count)) {
-            return;
-        }
-        living.on_item_pickup(item, &stack);
-        let taken = std::mem::replace(
-            &mut *item
+        let taken = {
+            let mut ground = item
                 .get_item_stack()
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-            ItemStack::EMPTY.clone(),
-        );
+                .unwrap_or_else(PoisonError::into_inner);
+            if ground.is_empty() || item.get_entity().removed.load(Ordering::SeqCst) {
+                return;
+            }
+            std::mem::replace(&mut *ground, ItemStack::EMPTY.clone())
+        };
+        living.pickup(item.get_entity(), u32::from(count));
+        living.on_item_pickup(item, &stack);
         self.mob_entity
             .set_item_slot_and_drop_when_killed(&EquipmentSlot::MAIN_HAND, taken);
         item.get_entity().remove();

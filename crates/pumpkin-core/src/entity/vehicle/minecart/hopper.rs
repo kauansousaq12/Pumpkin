@@ -35,6 +35,10 @@ impl HopperMinecart {
     }
 
     pub(super) fn tick(&self, entity: &Entity) {
+        // A cart whose chunk is unloading would take what its saved copy doesn't have.
+        let Some(_held) = entity.claim() else {
+            return;
+        };
         if !self.enabled.load(Ordering::Relaxed) || !entity.is_alive() {
             return;
         }

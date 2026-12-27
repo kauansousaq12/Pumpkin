@@ -704,6 +704,9 @@ impl EntityBase for TridentEntity {
                 return;
             }
         }
+        let Some(_held) = self.entity.claim() else {
+            return;
+        };
         if self.try_pickup(player) {
             let stack = self.item();
             player.increment_stat(StatisticCategory::PickedUp, i32::from(stack.item.id), 1);

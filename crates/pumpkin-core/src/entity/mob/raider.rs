@@ -610,7 +610,9 @@ impl Goal for ObtainRaidLeaderBannerGoal {
                 if dist < 1.414 * 1.414
                     && let Some(item) = cand.get_item_entity()
                 {
-                    mob.pick_up_item(item);
+                    if let Some(_held) = mob.get_entity().claim() {
+                        mob.pick_up_item(item);
+                    }
                     break;
                 }
                 let steered = mob.get_mob_entity().steered();

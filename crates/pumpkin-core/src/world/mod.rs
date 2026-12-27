@@ -4952,6 +4952,12 @@ impl World {
             new_entities
         });
 
+        // Marked before the copy: what is on the floor goes to the disk or to whoever takes
+        // it, never both. An item's count is then copied under the lock its takers hold.
+        for entity in &entities_to_remove {
+            entity.get_entity().mark_unloading();
+        }
+
         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
             .await;
         drop(save_guard);

@@ -2031,6 +2031,8 @@ pub struct Entity {
     pub push_impulse: AtomicCell<Vector3<f64>>,
     /// Set when an Entity is to be removed but could still be referenced
     pub removed: AtomicBool,
+    /// Held while something takes this entity, or takes with it, and to mark it unloading.
+    take_lock: std::sync::Mutex<()>,
     /// The last sent yaw value (encoded as u8) for change detection
     pub last_sent_yaw: AtomicU8,
     /// The last sent pitch value (encoded as u8) for change detection
@@ -2378,6 +2380,7 @@ impl Entity {
             sync_velocity: AtomicBool::new(false),
             push_impulse: AtomicCell::new(Vector3::default()),
             removed: AtomicBool::new(false),
+            take_lock: std::sync::Mutex::new(()),
             last_sent_yaw: AtomicU8::new(0),
             last_sent_pitch: AtomicU8::new(0),
             last_sent_head_yaw: AtomicU8::new(0),
@@ -5944,6 +5947,26 @@ impl Entity {
 
     pub fn get_eye_y(&self) -> f64 {
         self.pos.load().y + f64::from(self.entity_dimension.load().eye_height)
+    }
+
+    /// Holds off the chunk unload while something takes this entity, or takes with it.
+    /// `None` when it already left: its saved records have it.
+    pub(crate) fn claim(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let guard = self
+            .take_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!self.removed.load(std::sync::atomic::Ordering::SeqCst)).then_some(guard)
+    }
+
+    /// Before the unload copies the entity: waits for whoever is taking, stops the next one.
+    pub(crate) fn mark_unloading(&self) {
+        let _guard = self
+            .take_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.removed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn is_removed(&self) -> bool {

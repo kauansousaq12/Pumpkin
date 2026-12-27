@@ -1724,6 +1724,10 @@ pub(crate) fn pick_up_nearby_items(mob: &dyn Mob) {
     {
         return;
     }
+    // A mob whose chunk is unloading would take what its saved copy doesn't have.
+    let Some(_held) = entity.claim() else {
+        return;
+    };
     let reach = mob.get_pickup_reach();
     let area = entity.bounding_box.load().expand(reach.x, reach.y, reach.z);
     for candidate in world.get_entities_at_box(&area) {

@@ -1191,7 +1191,7 @@ impl LivingEntity {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if ground.is_empty()
-                || item.get_entity().is_removed()
+                || item.get_entity().removed.load(Ordering::SeqCst)
                 || !ground.are_items_and_components_equal(&approved)
             {
                 return None;

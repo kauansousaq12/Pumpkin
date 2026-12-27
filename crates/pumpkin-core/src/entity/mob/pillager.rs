@@ -283,13 +283,25 @@ impl Mob for PillagerEntity {
             return;
         }
         if self.has_active_raid() && stack.item == &Item::WHITE_BANNER {
-            if let Some(remainder) = self.add_to_inventory(stack) {
-                let mut guard = item
-                    .get_item_stack()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.item_count = remainder.item_count;
-            } else {
+            // Taken from the live stack under its lock, like every other pickup.
+            let mut ground = item
+                .get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ground.is_empty()
+                || item
+                    .get_entity()
+                    .removed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            let left = self
+                .add_to_inventory(ground.clone())
+                .map_or(0, |remainder| remainder.item_count);
+            ground.set_count(left);
+            drop(ground);
+            if left == 0 {
                 item.get_entity().remove();
             }
         }

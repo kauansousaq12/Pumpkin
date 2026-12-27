@@ -778,6 +778,11 @@ impl EntityBase for ArrowEntity {
             return;
         }
 
+        // Gone to another player or to the chunk's records.
+        let Some(_held) = self.entity.claim() else {
+            return;
+        };
+
         let mut stack = Self::pickup_item_stack(
             &self
                 .item_stack
