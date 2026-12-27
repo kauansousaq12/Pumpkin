@@ -269,7 +269,10 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
                     client.await_tasks().await;
                 }
                 // Leaving changes the world and the player's data, so not during a copy.
-                let _between = server.save_points.between_points().await;
+                let _between = server
+                    .save_points
+                    .between_points(format!("{} leaving", player.gameprofile.name))
+                    .await;
                 player.remove().await;
                 if player.client.can_save_player_data() {
                     player.save_on_disconnect(&server).await;
@@ -758,7 +761,10 @@ impl PumpkinServer {
                         client.close().await;
                         client.await_tasks().await;
                         // Leaving changes the world and the player's data, so not during a copy.
-                        let _between = server.save_points.between_points().await;
+                        let _between = server
+                            .save_points
+                            .between_points(format!("{} leaving", player.gameprofile.name))
+                            .await;
                         player.remove().await;
                         player.save_on_disconnect(&server).await;
                         server.remove_player(&player);
@@ -809,7 +815,10 @@ fn setup_stdin_console(server: &Arc<Server>) {
             let mut event = ServerCommandEvent::new(command.clone());
             event = server_clone.plugin_manager.fire(&server_clone, event).await;
             if !event.cancelled {
-                let _world = server_clone.save_points.between_points().await;
+                let _world = server_clone
+                    .save_points
+                    .between_points("a console command")
+                    .await;
                 server_clone.command_dispatcher.load().handle_command(
                     &command::CommandSender::Console.into_source(&server_clone),
                     command.as_str(),
@@ -882,7 +891,7 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
                 let mut event = ServerCommandEvent::new(line.clone());
                 event = server.plugin_manager.fire(&server, event).await;
                 if !event.cancelled {
-                    let _world = server.save_points.between_points().await;
+                    let _world = server.save_points.between_points("a console command").await;
                     server.command_dispatcher.load().handle_command(
                         &command::CommandSender::Console.into_source(&server),
                         &line,

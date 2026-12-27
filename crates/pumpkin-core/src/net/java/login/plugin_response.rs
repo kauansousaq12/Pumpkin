@@ -101,3 +101,48 @@ impl PendingConnection {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support;
+    use crate::plugin::api::events::player::player_leave::PlayerLeaveEvent;
+    use crate::plugin::{BoxFuture, EventPriority, EventRwHandler};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Leaves(AtomicUsize);
+
+    impl EventRwHandler<PlayerLeaveEvent> for Leaves {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            _event: &'a mut PlayerLeaveEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_still_listed_at_the_deadline_refuses_the_new_login()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.worlds.load()[0].clone();
+        let leaves = Arc::new(Leaves::default());
+        server
+            .plugin_manager
+            .register_blocking::<PlayerLeaveEvent, _>(leaves.clone(), EventPriority::Normal, None);
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Stuck")?;
+        player.leaving.store(true, Ordering::SeqCst);
+
+        assert!(!PendingConnection::evict_previous_session(&server, &player.gameprofile).await);
+
+        let listed = server.get_player_by_uuid(player.gameprofile.id);
+        assert!(listed.is_some_and(|listed| Arc::ptr_eq(&listed, &player)));
+        assert_eq!(leaves.0.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+}

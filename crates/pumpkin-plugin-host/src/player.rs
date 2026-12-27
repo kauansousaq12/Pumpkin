@@ -1924,10 +1924,12 @@ impl Player {
     }
 
     /// Teleports the player to another world at a specific position.
+    /// A move to another world asked for while a save point copies the world is not protected by it.
     // Off the plugin's store: the move waits on work that the store's own task cannot drive.
     #[api(blocking)]
     pub fn teleport_world(
         &self,
+        ctx: &HostContext<'_>,
         world_ref: World,
         position: Position,
         yaw: Option<f32>,
@@ -1938,19 +1940,20 @@ impl Player {
         let pitch = pitch.unwrap_or(level_info.spawn_pitch);
         drop(level_info);
 
-        tokio::runtime::Handle::current().block_on(self.0.teleport_world_with_cause(
+        tokio::runtime::Handle::current().block_on(self.0.teleport_world_for_plugin(
             world_ref,
             position.into(),
             Some(yaw),
             Some(pitch),
             TeleportCause::Plugin,
+            ctx.name,
         ));
     }
 
     /// Forces the player to respawn.
     #[api(blocking)]
-    pub fn respawn(&self) {
-        tokio::runtime::Handle::current().block_on(self.0.respawn());
+    pub fn respawn(&self, ctx: &HostContext<'_>) {
+        tokio::runtime::Handle::current().block_on(self.0.respawn(ctx.name));
     }
 
     /// Opens a GUI for the player.

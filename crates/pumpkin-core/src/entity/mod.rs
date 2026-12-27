@@ -2,6 +2,7 @@ use crate::block::blocks::bubble_column;
 use crate::block::entities::piston;
 use crate::plugin::api::events::entity::entity_teleport::EntityTeleportEvent;
 use crate::plugin::api::events::player::player_teleport::TeleportCause;
+use crate::server::save_point::PointGate;
 use crate::{
     entity::{
         ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag},
@@ -4379,7 +4380,7 @@ impl Entity {
                 };
                 player.spawn_task(async move {
                     player_arc
-                        .teleport_world_with_vehicle(destination, cause, None)
+                        .teleport_world_with_vehicle(destination, cause, None, PointGate::Wait)
                         .await;
                 });
             }

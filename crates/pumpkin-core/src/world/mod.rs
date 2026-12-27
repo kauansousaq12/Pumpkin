@@ -114,6 +114,7 @@ use pumpkin_protocol::bedrock::client::set_actor_data::{
 use pumpkin_protocol::bedrock::client::start_game::{
     BlockProperty, CStartGame, ServerTelemetryData,
 };
+use pumpkin_protocol::java::client::play::CUnloadChunk;
 use pumpkin_protocol::java::client::play::{
     CBlockUpdate, CRespawn, CSetBlockDestroyStage, CWorldEvent, PlayerSpawnData,
 };
@@ -3650,7 +3651,12 @@ impl World {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub async fn respawn_player(self: &Arc<Self>, player: &Arc<Player>, alive: bool) {
+    pub async fn respawn_player(
+        self: &Arc<Self>,
+        player: &Arc<Player>,
+        alive: bool,
+        gate: crate::server::save_point::PointGate<'_>,
+    ) {
         let last_death_location = player
             .last_death_location
             .lock()
@@ -3794,10 +3800,27 @@ impl World {
 
                         // Detach from the old world before publishing into the new one, so no
                         // observer sees the player in a world whose chunk manager doesn't match.
+                        // Held from here to the new list, like a teleport between worlds.
+                        let between = match &server {
+                            Some(server) => {
+                                server
+                                    .save_points
+                                    .hold_for_move(gate, &player.gameprofile.name)
+                                    .await
+                            }
+                            None => None,
+                        };
+                        let moving = player.world_change.lock().await;
+                        if player.leaving.load(Ordering::SeqCst) {
+                            return;
+                        }
                         if self.remove_player(player, false).await.is_none() {
                             return;
                         }
-                        player.unload_watched_chunks(self).await;
+                        let released_chunks = player.release_watched_chunks(self);
+                        for chunk in &released_chunks {
+                            player.try_send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y));
+                        }
                         player.change_world_chunks(&self.level, &destination);
                         player.living_entity.entity.set_world(destination.clone());
                         destination.players.rcu(|current_list| {
@@ -3805,6 +3828,9 @@ impl World {
                             new_list.push(player.clone());
                             new_list
                         });
+                        drop(moving);
+                        drop(between);
+                        player.clean_unwatched_chunks(self, released_chunks).await;
                         destination.update_sleeping_player_list();
                     }
 
@@ -3921,6 +3947,10 @@ impl World {
         // TODO: difficulty, exp bar, status effect
 
         // Registered after positioning; a same-dimension respawn keeps its client entities.
+        let moving = player.world_change.lock().await;
+        if player.leaving.load(Ordering::SeqCst) {
+            return;
+        }
         if target_world.uuid == self.uuid {
             // Clients never remove a dead entity themselves, so viewers would keep the corpse.
             target_world
@@ -3932,6 +3962,7 @@ impl World {
                 .entity_tracker
                 .repair_respawned_player(player, &target_world);
         }
+        drop(moving);
 
         player
             .living_entity

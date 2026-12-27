@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use crate::entity::ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag};
 use crate::entity::passive::abstract_horse::player_jump_pending_scale;
 use crate::plugin::api::events::enchantment::{EnchantItemEvent, PrepareItemEnchantEvent};
+use crate::server::save_point::PointGate;
 use crate::world::scoreboard::{BedrockScoreboard, Scoreboard, criteria::ObjectiveCriterion};
 use advancement::PlayerAdvancement;
 use arc_swap::ArcSwap;
@@ -778,6 +779,10 @@ pub struct Player {
     /// Set while a dimension change awaits its teleport confirmation.
     // TODO: vanilla also skips the portal cooldown countdown while this is set.
     pub is_changing_dimension: AtomicBool,
+    /// Set once the player is leaving: no world change starts after it.
+    pub(crate) leaving: AtomicBool,
+    /// Held while a world change has the player in neither list, so leaving waits for it.
+    pub(crate) world_change: tokio::sync::Mutex<()>,
     /// The pending teleport information, including the teleport ID and target location.
     pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
     /// The coordinates of the chunk section the player is currently watching.
@@ -1116,6 +1121,8 @@ impl Player {
             teleport_id_count: AtomicI32::new(0),
             teleport_issued_tick: AtomicI32::new(0),
             is_changing_dimension: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
+            world_change: tokio::sync::Mutex::new(()),
             mining: AtomicBool::new(false),
             mining_pos: Mutex::new(BlockPos::ZERO),
             mining_face: AtomicU8::new(0),
@@ -1700,6 +1707,10 @@ impl Player {
 
     /// Removes the [`Player`] out of the current [`World`].
     pub async fn remove(self: &Arc<Self>) {
+        // A change already under way finishes first; none starts afterwards.
+        self.leaving.store(true, Ordering::SeqCst);
+        drop(self.world_change.lock().await);
+
         if !self
             .current_screen_handler
             .lock()
@@ -5625,7 +5636,11 @@ impl Player {
         closest_entity
     }
 
-    async fn clean_unwatched_chunks(&self, world: &Arc<World>, chunks: Vec<Vector2<i32>>) {
+    pub(crate) async fn clean_unwatched_chunks(
+        &self,
+        world: &Arc<World>,
+        chunks: Vec<Vector2<i32>>,
+    ) {
         // Cancelling a join must not interrupt an entity save after removal from the registry.
         if self.client.spawn_pending() {
             chunker::schedule_chunk_cleanup(world, chunks);
@@ -5659,7 +5674,7 @@ impl Player {
 
     /// Gives up this player's hold on the chunks it watches in `world`, without awaiting.
     /// Returns the chunks nobody watches any more, for [`Self::clean_unwatched_chunks`].
-    fn release_watched_chunks(&self, world: &Arc<World>) -> Vec<Vector2<i32>> {
+    pub(crate) fn release_watched_chunks(&self, world: &Arc<World>) -> Vec<Vector2<i32>> {
         let radial_chunks = {
             let _sender = self
                 .chunk_sender
@@ -5713,6 +5728,7 @@ impl Player {
             TeleportTransition::absolute(new_world, position, yaw, pitch),
             cause,
             None,
+            PointGate::Try { plugin: None },
         )
         .await
     }
@@ -5735,10 +5751,31 @@ impl Player {
                         TeleportTransition::absolute(new_world, position, yaw, pitch),
                         cause,
                         Some(vehicle_id),
+                        PointGate::Wait,
                     )
                     .await;
             });
         }
+    }
+
+    /// [`Self::teleport_world_with_cause`] for a plugin, named if a save point leaves its
+    /// move unprotected.
+    pub async fn teleport_world_for_plugin(
+        self: &Arc<Self>,
+        new_world: Arc<World>,
+        position: Vector3<f64>,
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+        cause: TeleportCause,
+        plugin: Option<&str>,
+    ) -> bool {
+        self.teleport_world_with_vehicle(
+            TeleportTransition::absolute(new_world, position, yaw, pitch),
+            cause,
+            None,
+            PointGate::Try { plugin },
+        )
+        .await
     }
 
     pub(crate) fn on_inside_end_portal(&self, block: &Block) {
@@ -5843,7 +5880,12 @@ impl Player {
                     );
                 } else {
                     player
-                        .teleport_world_with_vehicle(transition, TeleportCause::EndPortal, None)
+                        .teleport_world_with_vehicle(
+                            transition,
+                            TeleportCause::EndPortal,
+                            None,
+                            PointGate::Wait,
+                        )
                         .await;
                 }
             }
@@ -5889,6 +5931,7 @@ impl Player {
         transition: TeleportTransition,
         cause: TeleportCause,
         mount_vehicle_id: Option<i32>,
+        gate: PointGate<'_>,
     ) -> bool {
         let TeleportTransition {
             new_world,
@@ -5940,6 +5983,12 @@ impl Player {
                 if !new_world.can_enter_chunk(self, position).await {
                     return false;
                 }
+                // Held only from here to the new world's list: the events and the terrain
+                // above may take long, and a point must not wait for them.
+                let between = server
+                    .save_points
+                    .hold_for_move(gate, &self.gameprofile.name)
+                    .await;
                 // Another transfer may have taken the player out of `current_world`
                 // while the events ran; then this one must leave its links alone.
                 if !Arc::ptr_eq(&self.living_entity.entity.world.load(), &current_world)
@@ -5950,6 +5999,10 @@ impl Player {
                     return false;
                 }
                 // Vanilla `ServerPlayer.teleportTo`; the bed belongs to the old world.
+                // A leaving player keeps bed and vehicle: `remove` records them.
+                if self.leaving.load(Ordering::SeqCst) {
+                    return false;
+                }
                 if self.is_sleeping() {
                     self.stop_sleep_in_bed(true, true);
                 }
@@ -5966,6 +6019,12 @@ impl Player {
                 self.last_sent_food.store(u8::MAX, Ordering::Relaxed);
                 self.last_sent_xp.store(-1, Ordering::Relaxed);
                 self.leave_vehicle_and_passengers_for_world_change();
+                // Taken after the bed and dismount events: a handler that moves the player
+                // again would wait for this lock forever.
+                let moving = self.world_change.lock().await;
+                if self.leaving.load(Ordering::SeqCst) {
+                    return false;
+                }
                 let Some(player) = current_world.remove_player(self, false).await else {
                     return false;
                 };
@@ -6062,6 +6121,7 @@ impl Player {
                     new_list.push(player.clone());
                     new_list
                 });
+                drop(between);
                 new_world.update_sleeping_player_list();
 
                 if new_world.dimension == pumpkin_data::dimension::Dimension::THE_NETHER {
@@ -6082,6 +6142,7 @@ impl Player {
 
                 // Registered after positioning, so spawns carry the new position.
                 new_world.add_arriving_player(&player);
+                drop(moving);
                 drop(transfer);
 
                 self.send_abilities_update();
@@ -7159,9 +7220,11 @@ impl Player {
         self.client.address().to_string()
     }
 
-    pub async fn respawn(self: &Arc<Self>) {
+    pub async fn respawn(self: &Arc<Self>, plugin: Option<&str>) {
         self.reset_mining();
-        self.world().respawn_player(self, false).await;
+        self.world()
+            .respawn_player(self, false, PointGate::Try { plugin })
+            .await;
         // The client rebuilt its attribute state on respawn, so send the held
         // weapon modifiers again.
         crate::entity::attributes::send_attribute_updates_for_living(
@@ -9749,7 +9812,12 @@ impl EntityBase for Player {
             // No task on a closed connection, so the player stays where it is.
             self.spawn_task(async move {
                 player_arc
-                    .teleport_world_with_cause(world, position, yaw, pitch, cause)
+                    .teleport_world_with_vehicle(
+                        TeleportTransition::absolute(world, position, yaw, pitch),
+                        cause,
+                        None,
+                        PointGate::Wait,
+                    )
                     .await;
             })
             .map(|_| position)

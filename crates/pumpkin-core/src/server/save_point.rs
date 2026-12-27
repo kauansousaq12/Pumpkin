@@ -11,7 +11,7 @@
 //! middle of a write can still leave part of a point on disk.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Cursor,
     io::Write,
     path::{Path, PathBuf},
@@ -55,6 +55,7 @@ struct State {
     /// When the last point that is on disk was copied; the server start before the first.
     written_at: Instant,
     warned_player_data: bool,
+    last_move_warning: Option<Instant>,
 }
 
 /// Plugins the point in progress still needs before it may touch the region files.
@@ -73,8 +74,45 @@ pub struct SavePoints {
     confirm_timeout: Duration,
     /// Held for writing while a point copies the world.
     world_gate: tokio::sync::RwLock<()>,
+    /// Who holds `world_gate` for reading, to name them when a point is kept waiting.
+    holders: Mutex<Holders>,
     /// Cancelled by the ticker when it exits.
     pub(crate) ticker_stopped: CancellationToken,
+}
+
+/// What a move to another world does when a save point has the gate.
+#[derive(Clone, Copy)]
+pub enum PointGate<'a> {
+    /// For a task of its own, which nothing waits for.
+    Wait,
+    /// For a caller that may be running inside the point's own event: waiting would deadlock.
+    Try { plugin: Option<&'a str> },
+}
+
+/// A point that waits longer than this for the world says who has it.
+const SLOW_GATE: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Holders {
+    next: u64,
+    named: BTreeMap<u64, String>,
+}
+
+/// Keeps points off while it lives, and keeps its holder's name on the list until then.
+pub struct Between<'a> {
+    holders: &'a Mutex<Holders>,
+    id: u64,
+    _gate: tokio::sync::RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for Between<'_> {
+    fn drop(&mut self) {
+        self.holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .named
+            .remove(&self.id);
+    }
 }
 
 struct Point {
@@ -305,11 +343,13 @@ impl SavePoints {
                 awaiting: None,
                 written_at: Instant::now(),
                 warned_player_data: false,
+                last_move_warning: None,
             }),
             written_changed: Notify::new(),
             confirmed: Notify::new(),
             confirm_timeout,
             world_gate: tokio::sync::RwLock::new(()),
+            holders: Mutex::default(),
             ticker_stopped: CancellationToken::new(),
         }
     }
@@ -322,8 +362,84 @@ impl SavePoints {
 
     /// Waits for a copy in progress. Work that changes the world outside the tick holds this
     /// while it runs, so it cannot fall in the middle of a point.
-    pub async fn between_points(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
-        self.world_gate.read().await
+    pub async fn between_points(&self, who: impl Into<String>) -> Between<'_> {
+        let gate = self.world_gate.read().await;
+        self.hold(gate, who.into())
+    }
+
+    fn hold<'a>(&'a self, gate: tokio::sync::RwLockReadGuard<'a, ()>, who: String) -> Between<'a> {
+        let mut holders = self
+            .holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = holders.next;
+        holders.next += 1;
+        holders.named.insert(id, who);
+        Between {
+            holders: &self.holders,
+            id,
+            _gate: gate,
+        }
+    }
+
+    /// Takes the world for a point, warning once if someone keeps it for too long.
+    async fn stop_world(&self, number: u64) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        // Pinned, so the warning does not lose the point its place in the queue.
+        let mut gate = std::pin::pin!(self.world_gate.write());
+        if let Ok(stopped) = tokio::time::timeout(SLOW_GATE, gate.as_mut()).await {
+            return stopped;
+        }
+        let names: Vec<String> = self
+            .holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .named
+            .values()
+            .cloned()
+            .collect();
+        warn!(
+            "Save point {number} has waited {SLOW_GATE:?} for the world, held by: {}",
+            names.join(", ")
+        );
+        gate.await
+    }
+
+    /// Holds points off while `player` is between two worlds, in neither player list.
+    pub async fn hold_for_move(&self, gate: PointGate<'_>, player: &str) -> Option<Between<'_>> {
+        let who = format!("{player} changing worlds");
+        match gate {
+            PointGate::Wait => Some(self.between_points(who).await),
+            PointGate::Try { plugin } => {
+                let held = self.try_between_points(who);
+                if held.is_none() {
+                    self.warn_unprotected_move(player, plugin.unwrap_or("?"));
+                }
+                held
+            }
+        }
+    }
+
+    fn warn_unprotected_move(&self, player: &str, plugin: &str) {
+        let mut state = self.state();
+        if state
+            .last_move_warning
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        state.last_move_warning = Some(Instant::now());
+        drop(state);
+        warn!(
+            "Plugin {plugin} moved {player} to another world during a save point: the move is \
+             not protected"
+        );
+    }
+
+    /// The same without waiting, for code that may be running inside the point's own event and
+    /// would wait for itself. `None` while a point copies or waits to.
+    pub fn try_between_points(&self, who: impl Into<String>) -> Option<Between<'_>> {
+        let gate = self.world_gate.try_read().ok()?;
+        Some(self.hold(gate, who.into()))
     }
 
     /// Asks for a point and returns its number.
@@ -465,7 +581,7 @@ impl SavePoints {
             state.next += 1;
             state.next - 1
         };
-        let _stopped = server.save_points.world_gate.write().await;
+        let _stopped = server.save_points.stop_world(number).await;
         // Tells a failed point from a later one that reuses its number after a restart.
         let nonce = rand::random();
         let started = Instant::now();
@@ -643,15 +759,24 @@ impl SavePoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::api::events::player::player_bed::PlayerBedLeaveEvent;
+    use crate::world::portal::TeleportTransition;
     use crate::{
         entity::ai::test_support,
         plugin::{BoxFuture, EventPriority, EventRwHandler},
     };
+    use crate::{
+        plugin::api::events::player::{
+            player_change_world::PlayerChangeWorldEvent, player_teleport::TeleportCause,
+        },
+        world::World,
+    };
     use pumpkin_nbt::compound::NbtCompound;
     use pumpkin_nbt::tag::NbtTag;
-    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
     use pumpkin_world::chunk::ChunkData;
     use std::sync::atomic::Ordering;
+    use tracing::instrument::WithSubscriber;
 
     const CHILD: &str = "PUMPKIN_SAVE_POINT_CHILD";
     const CHUNK: Vector2<i32> = Vector2::new(0, 0);
@@ -1185,5 +1310,457 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(server.tick_count.load(Ordering::Relaxed) > ticks);
         server.shutdown().await;
+    }
+
+    /// Counts, at each point, the world lists the player is in.
+    #[derive(Default)]
+    struct Census {
+        counts: std::sync::Mutex<Vec<usize>>,
+        /// Where the handler itself sends the player, inside the point.
+        send_to: std::sync::Mutex<Option<(Arc<crate::entity::player::Player>, Arc<World>)>>,
+    }
+
+    fn lists_holding(server: &Server, id: uuid::Uuid) -> usize {
+        server
+            .worlds
+            .load()
+            .iter()
+            .flat_map(|world| world.players.load().iter().cloned().collect::<Vec<_>>())
+            .filter(|player| player.gameprofile.id == id)
+            .count()
+    }
+
+    impl EventRwHandler<SavePointStartedEvent> for Census {
+        fn handle<'a>(
+            &'a self,
+            server: &'a Arc<Server>,
+            _event: &'a mut SavePointStartedEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                let send_to = self
+                    .send_to
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some((player, world)) = send_to {
+                    Box::pin(player.teleport_world_for_plugin(
+                        world,
+                        TARGET,
+                        None,
+                        None,
+                        TeleportCause::Plugin,
+                        Some("census"),
+                    ))
+                    .await;
+                }
+                if let Some(player) = server.get_all_players().first() {
+                    let id = player.gameprofile.id;
+                    self.counts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(lists_holding(server, id));
+                }
+            })
+        }
+    }
+
+    const TARGET: Vector3<f64> = Vector3::new(0.5, 80.0, 0.5);
+
+    async fn two_worlds(
+        folder: &tempfile::TempDir,
+    ) -> Result<(Arc<Server>, Arc<World>, Arc<World>, Arc<Census>), Box<dyn std::error::Error>>
+    {
+        let server = test_support::server(folder).await?;
+        let first = server.worlds.load()[0].clone();
+        let second = server.create_world("arena".into(), first.dimension.clone());
+        for world in [&first, &second] {
+            world
+                .level
+                .loaded_chunks
+                .insert(CHUNK, ChunkData::empty_sync(CHUNK.x, CHUNK.y));
+        }
+        let census = Arc::new(Census::default());
+        server
+            .plugin_manager
+            .register_blocking::<SavePointStartedEvent, _>(
+                census.clone(),
+                EventPriority::Normal,
+                None,
+            );
+        Ok((server, first, second, census))
+    }
+
+    fn transfer(
+        player: &Arc<crate::entity::player::Player>,
+        world: &Arc<World>,
+    ) -> tokio::task::JoinHandle<bool> {
+        let (player, world) = (player.clone(), world.clone());
+        tokio::spawn(async move {
+            player
+                .teleport_world_with_vehicle(
+                    TeleportTransition::absolute(world, TARGET, None, None),
+                    TeleportCause::Plugin,
+                    None,
+                    PointGate::Wait,
+                )
+                .await
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_point_always_finds_a_moving_player_in_one_world()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, first, second, census) = two_worlds(&folder).await?;
+        let (player, mut peer) = test_support::java_sound_recipient(&server, &first, "Mover")?;
+
+        // A full pipe would hold the move back after the point lets go of it.
+        tokio::spawn(async move { tokio::io::copy(&mut peer, &mut tokio::io::sink()).await });
+
+        for turn in 0..100 {
+            let moving = transfer(&player, if turn % 2 == 0 { &second } else { &first });
+            server.save_points.request();
+            let point = SavePoints::copy(&server).await;
+            drop(point);
+            moving.await?;
+        }
+
+        let counts = census
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(counts.len(), 100);
+        assert!(counts.iter().all(|count| *count == 1), "{counts:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_teleport_from_inside_a_point_does_not_wait_for_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, first, second, census) = two_worlds(&folder).await?;
+        let (player, _peer) = test_support::java_sound_recipient(&server, &first, "Inside")?;
+        *census
+            .send_to
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((player.clone(), second.clone()));
+
+        server.save_points.request();
+        tokio::time::timeout(Duration::from_secs(30), SavePoints::copy(&server)).await?;
+
+        assert!(Arc::ptr_eq(&player.world(), &second));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_in_the_middle_of_a_transfer_leaves_no_world_holding_the_player()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, first, second, _census) = two_worlds(&folder).await?;
+
+        for turn in 0..50 {
+            let (player, _peer) = test_support::java_sound_recipient(&server, &first, "Quitter")?;
+            let moving = transfer(&player, &second);
+            if turn % 2 == 0 {
+                tokio::task::yield_now().await;
+            }
+            let between = server.save_points.between_points("Leaver").await;
+            player.remove().await;
+            drop(between);
+            moving.await?;
+            assert_eq!(lists_holding(&server, player.gameprofile.id), 0, "{turn}");
+        }
+        Ok(())
+    }
+
+    /// Answers the bed event with another move of the same player.
+    struct MoveAgain(Arc<World>);
+
+    impl EventRwHandler<PlayerBedLeaveEvent> for MoveAgain {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut PlayerBedLeaveEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                Box::pin(event.player.teleport_world_with_vehicle(
+                    TeleportTransition::absolute(self.0.clone(), TARGET, None, None),
+                    TeleportCause::Plugin,
+                    None,
+                    PointGate::Try { plugin: None },
+                ))
+                .await;
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_from_inside_its_own_bed_event_does_not_lock_up()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, first, second, _census) = two_worlds(&folder).await?;
+        server
+            .plugin_manager
+            .register_blocking::<PlayerBedLeaveEvent, _>(
+                Arc::new(MoveAgain(second.clone())),
+                EventPriority::Normal,
+                None,
+            );
+        let (player, mut peer) = test_support::java_sound_recipient(&server, &first, "Sleeper")?;
+        tokio::spawn(async move { tokio::io::copy(&mut peer, &mut tokio::io::sink()).await });
+        player
+            .sleeping_bed_pos
+            .store(Some(pumpkin_util::math::position::BlockPos::new(0, 64, 0)));
+
+        tokio::time::timeout(Duration::from_secs(30), transfer(&player, &second)).await??;
+
+        assert!(Arc::ptr_eq(&player.world(), &second));
+        assert_eq!(lists_holding(&server, player.gameprofile.id), 1);
+        Ok(())
+    }
+
+    /// A world a player respawns from into the first one.
+    fn nether(server: &Arc<Server>) -> Arc<World> {
+        let world = server.create_world(
+            "hell".into(),
+            pumpkin_data::dimension::Dimension::THE_NETHER,
+        );
+        world
+            .level
+            .loaded_chunks
+            .insert(CHUNK, ChunkData::empty_sync(CHUNK.x, CHUNK.y));
+        world
+    }
+
+    fn respawn(
+        player: &Arc<crate::entity::player::Player>,
+        from: &Arc<World>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (player, from) = (player.clone(), from.clone());
+        tokio::spawn(async move {
+            from.respawn_player(&player, false, PointGate::Wait).await;
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_in_the_middle_of_a_respawn_leaves_the_player_free_to_come_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, _first, _second, _census) = two_worlds(&folder).await?;
+        let hell = nether(&server);
+
+        for turn in 0..50 {
+            let (player, _peer) = test_support::java_sound_recipient(&server, &hell, "Dead")?;
+            let dying = respawn(&player, &hell);
+            for _ in 0..turn % 8 {
+                tokio::task::yield_now().await;
+            }
+            let between = server.save_points.between_points("Leaver").await;
+            player.remove().await;
+            drop(between);
+            tokio::time::timeout(Duration::from_secs(30), dying).await??;
+            assert_eq!(lists_holding(&server, player.gameprofile.id), 0, "{turn}");
+            assert!(server.get_player_by_uuid(player.gameprofile.id).is_none());
+        }
+        Ok(())
+    }
+
+    /// Repeats a move with a client that never reads until one is left waiting on it, and
+    /// takes a point after each.
+    async fn points_end_beside_a_client_that_does_not_read(
+        server: &Arc<Server>,
+        mut next: impl FnMut() -> tokio::task::JoinHandle<()>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for _ in 0..400 {
+            let moving = next();
+            server.save_points.request();
+            drop(tokio::time::timeout(Duration::from_secs(10), SavePoints::copy(server)).await?);
+            if tokio::time::timeout(Duration::from_secs(5), moving)
+                .await
+                .is_err()
+            {
+                server.save_points.request();
+                drop(
+                    tokio::time::timeout(Duration::from_secs(10), SavePoints::copy(server)).await?,
+                );
+                return Ok(());
+            }
+        }
+        Err("the pipe to the client never filled".into())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_does_not_read_holds_no_point_in_a_transfer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, first, second, _census) = two_worlds(&folder).await?;
+        let (player, _peer) = test_support::java_sound_recipient(&server, &first, "Deaf")?;
+        let mut turn = 0;
+        points_end_beside_a_client_that_does_not_read(&server, || {
+            turn += 1;
+            let moving = transfer(&player, if turn % 2 == 1 { &second } else { &first });
+            tokio::spawn(async move {
+                let _ = moving.await;
+            })
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_does_not_read_holds_no_point_in_a_respawn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, _first, _second, _census) = two_worlds(&folder).await?;
+        let hell = nether(&server);
+        let (player, _peer) = test_support::java_sound_recipient(&server, &hell, "Deaf")?;
+        points_end_beside_a_client_that_does_not_read(&server, || {
+            let (player, hell) = (player.clone(), hell.clone());
+            tokio::spawn(async move {
+                if !Arc::ptr_eq(&player.world(), &hell) {
+                    player
+                        .teleport_world_with_vehicle(
+                            TeleportTransition::absolute(hell.clone(), TARGET, None, None),
+                            TeleportCause::Plugin,
+                            None,
+                            PointGate::Wait,
+                        )
+                        .await;
+                }
+                hell.respawn_player(&player, false, PointGate::Wait).await;
+            })
+        })
+        .await
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_point_kept_waiting_names_the_holder_once_and_still_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, _first, _second, _census) = two_worlds(&folder).await?;
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+
+        let held = server
+            .save_points
+            .between_points("Slowpoke changing worlds")
+            .await;
+        let gone = server.save_points.between_points("Gone").await;
+        drop(gone);
+        server.save_points.request();
+        let release = async {
+            tokio::time::sleep(SLOW_GATE * 2 + Duration::from_millis(500)).await;
+            drop(held);
+        };
+        let point = SavePoints::copy(&server).with_subscriber(subscriber);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(point, release)
+        })
+        .await?;
+
+        let text = String::from_utf8(
+            log.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )?;
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("has waited"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{text}");
+        assert!(
+            warnings[0].ends_with("held by: Slowpoke changing worlds"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    /// A plugin that thinks about a change of world for two seconds.
+    struct Slow;
+
+    impl EventRwHandler<PlayerChangeWorldEvent> for Slow {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            _event: &'a mut PlayerChangeWorldEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(tokio::time::sleep(Duration::from_secs(2)))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_plugin_does_not_hold_the_point() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, first, second, _census) = two_worlds(&folder).await?;
+        server
+            .plugin_manager
+            .register_blocking::<PlayerChangeWorldEvent, _>(
+                Arc::new(Slow),
+                EventPriority::Normal,
+                None,
+            );
+        let (player, _peer) = test_support::java_sound_recipient(&server, &first, "Waited")?;
+
+        let moving = transfer(&player, &second);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        server.save_points.request();
+        tokio::time::timeout(Duration::from_secs(1), SavePoints::copy(&server)).await?;
+
+        assert!(!moving.is_finished());
+        assert!(moving.await?);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn terrain_still_to_be_made_does_not_hold_the_point()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (server, first, second, _census) = two_worlds(&folder).await?;
+        let (player, _peer) = test_support::java_sound_recipient(&server, &first, "Explorer")?;
+
+        let (moved, far) = (player.clone(), second.clone());
+        let moving = tokio::spawn(async move {
+            moved
+                .teleport_world_with_vehicle(
+                    TeleportTransition::absolute(
+                        far,
+                        Vector3::new(10_000.5, 80.0, 10_000.5),
+                        None,
+                        None,
+                    ),
+                    TeleportCause::Plugin,
+                    None,
+                    PointGate::Wait,
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        server.save_points.request();
+        tokio::time::timeout(Duration::from_secs(1), SavePoints::copy(&server)).await?;
+
+        assert!(moving.await?);
+        Ok(())
     }
 }

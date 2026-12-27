@@ -25,7 +25,11 @@ impl JavaClient {
                     player_c
                         .world()
                         .clone()
-                        .respawn_player(&player_c, false)
+                        .respawn_player(
+                            &player_c,
+                            false,
+                            crate::server::save_point::PointGate::Wait,
+                        )
                         .await;
                     if hardcore {
                         player_c.set_gamemode(GameMode::Spectator);

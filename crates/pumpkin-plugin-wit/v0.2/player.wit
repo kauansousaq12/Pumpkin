@@ -1165,6 +1165,7 @@ interface player {
         /// Teleports the player to a position in a world.
         teleport: async func(position: position, yaw: option<f32>, pitch: option<f32>, %world: %world);
         /// Teleports the player to another world at a specific position.
+        /// A move to another world asked for while a save point copies the world is not protected by it.
         teleport-world: async func(world-ref: %world, position: position, yaw: option<f32>, pitch: option<f32>);
         /// Forces the player to respawn.
         respawn: async func();
