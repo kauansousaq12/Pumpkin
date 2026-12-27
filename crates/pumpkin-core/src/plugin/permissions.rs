@@ -65,6 +65,10 @@ pub const SYS_INFO_RAM: &str = "sys.info.ram";
 /// Allows the plugin to read OS information.
 pub const SYS_INFO_OS: &str = "sys.info.os";
 
+/// Allows the plugin to send pre-encoded packets to many players in one call.
+/// A malformed packet disconnects whoever receives it.
+pub const PACKET_SEND: &str = "packet.send";
+
 /// Allows the plugin to initiate a server shutdown.
 pub const SERVER_SHUTDOWN: &str = "server.shutdown";
 
@@ -106,6 +110,7 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
         SYS_INFO_RAM => Some("Allows the plugin to read RAM information."),
         SYS_INFO_OS => Some("Allows the plugin to read OS information."),
         SERVER_SHUTDOWN => Some("Allows the plugin to initiate a server shutdown."),
+        PACKET_SEND => Some("Allows the plugin to send raw packets to many players at once."),
         p if p.starts_with(SYS_ENV_PREFIX) => {
             Some("Allows the plugin to read specific environment variables.")
         }

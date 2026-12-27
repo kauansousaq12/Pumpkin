@@ -62,5 +62,8 @@ pub const SYS_INFO_RAM: &str = "sys.info.ram";
 /// Read OS information
 pub const SYS_INFO_OS: &str = "sys.info.os";
 
+/// Send pre-encoded packets to many players in one call (`server.send-raw-packets`)
+pub const PACKET_SEND: &str = "packet.send";
+
 /// Initiate a server shutdown
 pub const SERVER_SHUTDOWN: &str = "server.shutdown";

@@ -94,6 +94,7 @@ use crate::net::{
     ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig, decrement_pending_bytes,
 };
 use crate::plugin::api::events::world::chunk_send::ChunkSend;
+use crate::plugin::permissions::PACKET_SEND;
 use crate::plugin::player::player_custom_payload::PlayerCustomPayloadEvent;
 use crate::plugin::server::packet::PacketSentEvent;
 use crate::{error::PumpkinError, server::Server};
@@ -158,6 +159,76 @@ fn finish_outgoing_event(
         frame_packet(event.packet_id, &event.payload)
     };
     Transformed { packet, extras }
+}
+
+/// A connection with more than this waiting to be written is skipped by a batch send.
+pub const MAX_BATCH_PENDING_BYTES: usize = 1024 * 1024;
+/// Limits of one batch send, see [`check_packet_batch`].
+pub const MAX_BATCH_PLAYERS: usize = 1000;
+pub const MAX_BATCH_PACKETS: usize = 2048;
+pub const MAX_BATCH_PACKET_BYTES: usize = 32767;
+pub const MAX_BATCH_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// Validates a whole batch before anything is queued.
+fn check_packet_batch(players: usize, packets: &[Vec<u8>]) -> Result<(), String> {
+    if players > MAX_BATCH_PLAYERS {
+        return Err(format!(
+            "{players} players, the limit is {MAX_BATCH_PLAYERS}"
+        ));
+    }
+    if packets.len() > MAX_BATCH_PACKETS {
+        return Err(format!(
+            "{} packets, the limit is {MAX_BATCH_PACKETS}",
+            packets.len()
+        ));
+    }
+    let mut total = 0;
+    for (index, packet) in packets.iter().enumerate() {
+        if packet.is_empty() || packet.len() > MAX_BATCH_PACKET_BYTES {
+            return Err(format!(
+                "packet {index} has {} bytes, it must have 1 to {MAX_BATCH_PACKET_BYTES}",
+                packet.len()
+            ));
+        }
+        total += packet.len();
+    }
+    if total > MAX_BATCH_TOTAL_BYTES {
+        return Err(format!(
+            "{total} bytes of packets, the limit is {MAX_BATCH_TOTAL_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
+/// `send-raw-packets` of the plugin API: who did not receive, or why nothing was sent.
+pub fn send_packet_batch(
+    server: &Server,
+    permissions: &[String],
+    players: Vec<uuid::Uuid>,
+    packets: Vec<Vec<u8>>,
+) -> Result<Vec<uuid::Uuid>, String> {
+    if !permissions.iter().any(|p| p == PACKET_SEND) {
+        return Err(format!("missing permission {PACKET_SEND}"));
+    }
+    check_packet_batch(players.len(), &packets)?;
+    let packets: Vec<Bytes> = packets.into_iter().map(Bytes::from).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut skipped = Vec::new();
+    for id in players {
+        if !seen.insert(id) {
+            continue;
+        }
+        let sent = server.get_player_by_uuid(id).is_some_and(|player| {
+            player
+                .client
+                .java()
+                .is_some_and(|client| client.try_enqueue_packet_batch(&packets))
+        });
+        if !sent {
+            skipped.push(id);
+        }
+    }
+    Ok(skipped)
 }
 
 #[repr(C)]
@@ -932,6 +1003,21 @@ impl JavaClient {
             OutgoingPacket::normal(packet_data).with_transform(transform),
             packet_len,
         )
+    }
+
+    /// Queues every packet (id + body) without firing `PacketSentEvent`, or none of them: `false`
+    /// when the connection is closed, not in play, or already more than
+    /// [`MAX_BATCH_PENDING_BYTES`] behind. Never waits.
+    pub fn try_enqueue_packet_batch(&self, packets: &[Bytes]) -> bool {
+        if self.close_token.is_cancelled()
+            || self.connection_state.load() != ConnectionState::Play
+            || self.pending_bytes.load(Ordering::Acquire) > MAX_BATCH_PENDING_BYTES
+        {
+            return false;
+        }
+        packets
+            .iter()
+            .all(|packet| self.try_enqueue_packet_data_unobserved(packet.clone()))
     }
 
     /// Queues an already-formatted raw Java packet (`packet_id` + client-version `payload`)
@@ -1735,6 +1821,128 @@ mod tests {
     use pumpkin_world::chunk::ChunkData;
     use std::time::Duration;
     use tokio::{sync::Notify, time::timeout};
+
+    fn can_send() -> Vec<String> {
+        vec![PACKET_SEND.to_string()]
+    }
+
+    /// Ids of the packets read until the keep alive that marks the end.
+    async fn read_ids(peer: &mut tokio::io::DuplexStream, end: u8) -> Vec<i32> {
+        let mut decoder = TCPNetworkDecoder::new(peer);
+        let mut ids = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let packet = decoder.get_raw_packet().await.unwrap();
+                ids.push(packet.id);
+                if packet.payload.first() == Some(&end) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        ids
+    }
+
+    #[tokio::test]
+    async fn batch_keeps_order_skips_who_left_and_sends_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = server(&folder).await.unwrap();
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, mut peer) = java_sound_recipient(&server, &world, "Batch").unwrap();
+        let id = player.gameprofile.id;
+        let gone = uuid::Uuid::new_v4();
+
+        let send = |packets| send_packet_batch(&server, &can_send(), vec![id, gone, id], packets);
+        assert_eq!(send(vec![vec![1, 0], vec![2, 0]]), Ok(vec![gone]));
+        let client = player.client.java().unwrap();
+        assert!(client.try_enqueue_packet_data_unobserved(Bytes::from_static(&[3, 0])));
+        assert_eq!(send(vec![vec![4, 9]]), Ok(vec![gone]));
+
+        assert_eq!(read_ids(&mut peer, 9).await, [1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn batch_refuses_everything_when_a_limit_or_the_permission_fails() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = server(&folder).await.unwrap();
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, mut peer) = java_sound_recipient(&server, &world, "Batch").unwrap();
+        let one = vec![player.gameprofile.id];
+        let ok = vec![1u8, 0];
+
+        assert!(send_packet_batch(&server, &[], one.clone(), vec![ok.clone()]).is_err());
+        let too_many_players = vec![player.gameprofile.id; MAX_BATCH_PLAYERS + 1];
+        assert!(
+            send_packet_batch(&server, &can_send(), too_many_players, vec![ok.clone()]).is_err()
+        );
+        for packets in [
+            vec![ok.clone(); MAX_BATCH_PACKETS + 1],
+            vec![ok.clone(), vec![]],
+            vec![ok.clone(), vec![1; MAX_BATCH_PACKET_BYTES + 1]],
+            vec![
+                vec![1; MAX_BATCH_PACKET_BYTES];
+                MAX_BATCH_TOTAL_BYTES / MAX_BATCH_PACKET_BYTES + 1
+            ],
+        ] {
+            assert!(send_packet_batch(&server, &can_send(), one.clone(), packets).is_err());
+        }
+
+        assert_eq!(
+            send_packet_batch(&server, &can_send(), one, vec![vec![5, 9]]),
+            Ok(vec![])
+        );
+        assert_eq!(read_ids(&mut peer, 9).await, [5]);
+    }
+
+    #[tokio::test]
+    async fn batch_skips_a_client_that_stopped_reading_until_it_drains() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = server(&folder).await.unwrap();
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (slow, mut slow_peer) = java_sound_recipient(&server, &world, "Slow").unwrap();
+        let (fast, mut fast_peer) = java_sound_recipient(&server, &world, "Fast").unwrap();
+        let ids = vec![slow.gameprofile.id, fast.gameprofile.id];
+        // Random enough to stay large on the wire even with compression.
+        let big: Vec<u8> = (0..32000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8 | 1)
+            .collect();
+        let mut big = big;
+        big[0] = 1;
+        big[1] = 0;
+
+        let mut skipped = Vec::new();
+        for _ in 0..200 {
+            skipped =
+                send_packet_batch(&server, &can_send(), ids.clone(), vec![big.clone()]).unwrap();
+            // The fast one reads as it goes, the slow one never does.
+            let mut decoder = TCPNetworkDecoder::new(&mut fast_peer);
+            timeout(Duration::from_secs(2), decoder.get_raw_packet())
+                .await
+                .expect("the fast client waited for the slow one")
+                .unwrap();
+            if !skipped.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(skipped, [slow.gameprofile.id]);
+        let slow_client = slow.client.java().unwrap();
+        let behind = slow_client.pending_bytes.load(Ordering::Acquire);
+        assert!(behind <= MAX_BATCH_PENDING_BYTES + big.len());
+
+        let mut decoder = TCPNetworkDecoder::new(&mut slow_peer);
+        timeout(Duration::from_secs(5), async {
+            while slow_client.pending_bytes.load(Ordering::Acquire) > 0 {
+                let _ = timeout(Duration::from_millis(100), decoder.get_raw_packet()).await;
+            }
+        })
+        .await
+        .expect("the slow client never drained");
+        assert_eq!(
+            send_packet_batch(&server, &can_send(), ids, vec![vec![6, 0]]),
+            Ok(vec![])
+        );
+    }
 
     const BLOCKING_KEEP_ALIVE_ID: i64 = 1;
 
