@@ -2,6 +2,7 @@
 
 use super::light;
 use super::util::write_compound_nbt;
+use crate::block::entities::block_entity_client_update_tag;
 use pumpkin_data::block_properties::{TrialSpawnerLikeProperties, TrialSpawnerState};
 use pumpkin_data::packet::clientbound::play::LEVEL_CHUNK_WITH_LIGHT;
 use pumpkin_nbt::compound::NbtCompound;
@@ -179,7 +180,10 @@ impl CChunkData<'_> {
                     write_entry(&mut write, version, pos, id, &NbtCompound::new())?;
                     continue;
                 }
-                let mut client_nbt = nbt.clone();
+                let mut client_nbt = block_entity_client_update_tag(
+                    u16::try_from(id).unwrap_or(u16::MAX),
+                    nbt.clone(),
+                );
                 for key in [
                     "id",
                     "x",
