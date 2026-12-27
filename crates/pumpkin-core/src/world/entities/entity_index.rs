@@ -372,7 +372,6 @@ impl PlayerIndex {
     }
 }
 
-/// Live broad phase for the world's non-player entity queries.
 /// Releases a reserved entity UUID when `World::add_entity_silent` finishes or unwinds.
 pub struct PendingUuidGuard<'a> {
     pending_uuids: &'a Mutex<FxHashSet<Uuid>>,
@@ -389,13 +388,6 @@ impl Drop for PendingUuidGuard<'_> {
 }
 
 /// Live broad phase for the world's non-player entity queries.
-#[derive(Default)]
-pub struct EntityIndex {
-    inner: RwLock<Index>,
-    players: RwLock<PlayerIndex>,
-    pending_uuids: Mutex<FxHashSet<Uuid>>,
-}
-
 #[derive(Default)]
 pub struct EntityIndex {
     inner: RwLock<Index>,
