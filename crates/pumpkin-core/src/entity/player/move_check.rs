@@ -34,6 +34,32 @@ impl MoveState {
     }
 }
 
+/// Average horizontal speed over about 1.5 s, in blocks per second. Only reported.
+#[derive(Default)]
+pub struct SpeedWindow {
+    start: Option<Instant>,
+    distance: f64,
+    limit: f64,
+}
+
+impl SpeedWindow {
+    pub const fn clear(&mut self) {
+        todo!()
+    }
+
+    /// Counts a move of `distance` blocks under `limit`. At the end of a window, the
+    /// average speed and the limit, when the speed is over it.
+    pub fn add(&mut self, now: Instant, distance: f64, limit: f64) -> Option<(f64, f64)> {
+        todo!()
+    }
+}
+
+/// The most blocks per second the movement speed attribute explains, with slack.
+#[must_use]
+pub fn speed_limit(attribute: f64, on_ice: bool) -> f64 {
+    todo!()
+}
+
 /// Start of the current tick and how many moves arrived in it.
 #[derive(Clone, Copy, Default)]
 pub struct MoveWindow {
@@ -152,6 +178,45 @@ mod tests {
         assert_eq!(w.packets, 1);
         w.follow(v(80.0, 64.0, 0.0));
         assert_eq!((w.packets, w.first_good), (0, v(80.0, 64.0, 0.0)));
+    }
+
+    #[test]
+    fn sprint_jumping_fits_the_limit_and_ice_allows_more() {
+        // Vanilla: sprinting is attribute 0.13 and sprint jumping about 7.13 blocks per second.
+        assert!(speed_limit(0.13, false) > 7.13 && speed_limit(0.13, false) < 10.0);
+        assert!(speed_limit(0.13, true) > 16.0);
+    }
+
+    #[test]
+    fn only_a_whole_window_over_the_limit_is_reported() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut fast = SpeedWindow::default();
+        assert_eq!(fast.add(at(0), 5.0, 9.0), None);
+        assert_eq!(fast.add(at(1000), 12.0, 9.0), None);
+        assert_eq!(fast.add(at(2000), 12.0, 9.0), Some((12.0, 9.0)));
+
+        let mut honest = SpeedWindow::default();
+        honest.add(at(0), 0.0, 9.0);
+        // A burst after a stall averages out over the window.
+        assert_eq!(honest.add(at(2000), 14.0, 9.0), None);
+
+        let mut cleared = SpeedWindow::default();
+        cleared.add(at(0), 0.0, 9.0);
+        cleared.clear();
+        assert_eq!(cleared.add(at(2000), 100.0, 9.0), None);
+    }
+
+    #[test]
+    fn the_highest_limit_of_the_window_counts() {
+        let start = Instant::now();
+        let mut window = SpeedWindow::default();
+        window.add(start, 0.0, 9.0);
+        window.add(start + Duration::from_millis(100), 1.0, 30.0);
+        assert_eq!(
+            window.add(start + Duration::from_secs(2), 30.0, 9.0),
+            None
+        );
     }
 
     #[test]
