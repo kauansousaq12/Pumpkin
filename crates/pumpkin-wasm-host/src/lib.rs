@@ -60,6 +60,7 @@ pub mod scheduler;
 pub mod signature;
 pub mod state;
 pub mod uuid;
+mod watch;
 pub mod world;
 pub mod worldgen_worker;
 
