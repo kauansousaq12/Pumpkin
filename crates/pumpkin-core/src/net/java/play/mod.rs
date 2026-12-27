@@ -262,6 +262,10 @@ pub mod swing_arm;
 pub mod tag_query;
 pub mod teleport_to_entity;
 pub mod test_instance_block_action;
+
+/// Entity ids from here on are never handed out by the server: plugins use them for entities that
+/// only exist on the client, and clicking one never kicks.
+const FIRST_PLUGIN_ENTITY_ID: i32 = 0x4000_0000;
 pub mod update_sign;
 pub mod use_item;
 pub mod use_item_on;

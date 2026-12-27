@@ -172,7 +172,7 @@ impl JavaClient {
                 PlayerInteractUnknownEntityEvent::new(player, entity_id.0, action);
 
                 'after: {
-                    if event.action == ActionType::Attack {
+                    if event.action == ActionType::Attack && entity_id.0 < FIRST_PLUGIN_ENTITY_ID {
                         error!(
                             "Player id {} interacted with entity id {}, which was not found.",
                             player.entity_id(),
@@ -208,4 +208,119 @@ pub(super) fn valid_target(
             .get_living_entity()
             .is_none_or(crate::entity::living::LivingEntity::is_alive)
         && player.can_interact_with_entity(target.as_ref(), 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_protocol::{
+        VarInt,
+        java::server::play::{ActionType, SAttack, SInteract},
+    };
+
+    use crate::entity::ai::test_support;
+    use crate::plugin::player::player_interact_unknown_entity_event::PlayerInteractUnknownEntityEvent;
+    use crate::server::Server;
+
+    const FAKE: i32 = 0x4100_0007;
+    const GONE: i32 = 123_456;
+
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<(i32, ActionType)>>);
+
+    impl crate::plugin::EventRwHandler<PlayerInteractUnknownEntityEvent> for Seen {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut PlayerInteractUnknownEntityEvent,
+        ) -> crate::plugin::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((event.entity_id, event.action));
+            })
+        }
+    }
+
+    enum Click {
+        /// The attack packet of 26.1 and later.
+        Attack,
+        /// The interact packet: a use, or an attack from an older client.
+        Interact(ActionType),
+    }
+
+    /// Clicks an entity the server does not have. Returns what plugins saw and whether the player
+    /// was kicked.
+    async fn click(
+        entity_id: i32,
+        click: Click,
+    ) -> Result<(Vec<(i32, ActionType)>, bool), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Clicker")?;
+        player.set_client_loaded(true);
+        let seen = Arc::new(Seen::default());
+        server.plugin_manager.register_blocking(
+            Arc::clone(&seen),
+            crate::plugin::EventPriority::Normal,
+            None,
+        );
+
+        let client = player.client.java().ok_or("expected Java client")?;
+        match click {
+            Click::Attack => client.handle_attack(
+                &player,
+                &SAttack {
+                    entity_id: VarInt(entity_id),
+                },
+                &server,
+            ),
+            Click::Interact(action) => client.handle_interact(
+                &player,
+                &SInteract {
+                    entity_id: VarInt(entity_id),
+                    r#type: VarInt(action as i32),
+                    target_position: None,
+                    hand: None,
+                    sneaking: false,
+                },
+                &server,
+            ),
+        }
+        let kicked = client.is_closed();
+        let seen = std::mem::take(&mut *seen.0.lock().unwrap_or_else(PoisonError::into_inner));
+        world.level.shutdown().await;
+        Ok((seen, kicked))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_click_on_a_plugin_entity_reaches_plugins_and_never_kicks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (sent, action) in [
+            (Click::Attack, ActionType::Attack),
+            (Click::Interact(ActionType::Attack), ActionType::Attack),
+            (
+                Click::Interact(ActionType::InteractAt),
+                ActionType::InteractAt,
+            ),
+        ] {
+            assert_eq!(click(FAKE, sent).await?, (vec![(FAKE, action)], false));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_server_entity_is_treated_as_before()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(click(GONE, Click::Attack).await?, (vec![], false));
+        assert_eq!(
+            click(GONE, Click::Interact(ActionType::Attack)).await?,
+            (vec![(GONE, ActionType::Attack)], true)
+        );
+        Ok(())
+    }
 }
