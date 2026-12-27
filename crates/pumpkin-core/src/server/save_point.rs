@@ -1345,7 +1345,10 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let folder = tempfile::tempdir()?;
         let (server, first, second, census) = two_worlds(&folder).await?;
-        let (player, _peer) = test_support::java_sound_recipient(&server, &first, "Mover")?;
+        let (player, mut peer) = test_support::java_sound_recipient(&server, &first, "Mover")?;
+
+        // A full pipe would hold the move back after the point lets go of it.
+        tokio::spawn(async move { tokio::io::copy(&mut peer, &mut tokio::io::sink()).await });
 
         for turn in 0..100 {
             let moving = transfer(&player, if turn % 2 == 0 { &second } else { &first });
@@ -1395,10 +1398,9 @@ mod tests {
             if turn % 2 == 0 {
                 tokio::task::yield_now().await;
             }
-            {
-                let _between = server.save_points.between_points().await;
-                player.remove().await;
-            }
+            let between = server.save_points.between_points().await;
+            player.remove().await;
+            drop(between);
             moving.await?;
             assert_eq!(lists_holding(&server, player.gameprofile.id), 0, "{turn}");
         }
