@@ -25,6 +25,7 @@ pub use loot_table as chest_loot_table;
 #[path = "generated/item.rs"]
 pub mod item;
 
+pub mod book_cargo;
 #[cfg(feature = "item")]
 pub mod item_stack;
 

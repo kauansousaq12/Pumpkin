@@ -20,6 +20,16 @@ pub struct BookSizeConfig {
     #[serde(alias = "total-multiplier")]
     #[toml(default = Self::default().total_multiplier, alias = "total-multiplier")]
     pub total_multiplier: f64,
+    /// Bytes of saved data a shulker box may hold before it stops taking books and bundles.
+    /// While above zero, bundles also take no books. Zero keeps vanilla behaviour.
+    #[serde(alias = "container-max")]
+    #[toml(default = Self::default().container_max, alias = "container-max")]
+    pub container_max: u32,
+    /// Action bar text shown when a shulker box refuses an item for being full of books.
+    /// Empty shows nothing.
+    #[serde(alias = "container-full-message")]
+    #[toml(default = Self::default().container_full_message, alias = "container-full-message")]
+    pub container_full_message: String,
 }
 
 impl Default for BookSizeConfig {
@@ -28,6 +38,8 @@ impl Default for BookSizeConfig {
             enabled: true,
             page_max: 2560,
             total_multiplier: 0.98,
+            container_max: 100 * 1024,
+            container_full_message: "Esta caixa já tem livros demais. Use outra caixa.".to_owned(),
         }
     }
 }

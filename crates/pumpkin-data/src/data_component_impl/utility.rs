@@ -721,6 +721,14 @@ impl BundleContentsImpl {
         if !Self::can_item_be_in_bundle(stack) {
             return 0;
         }
+        // With a book limit set, books stay out of bundles, and a bundle already holding
+        // one only gives items back.
+        if crate::book_cargo::LIMIT.load(std::sync::atomic::Ordering::Relaxed) > 0
+            && (crate::book_cargo::holds_book(stack)
+                || self.items.iter().any(crate::book_cargo::holds_book))
+        {
+            return 0;
+        }
         let Some(current) = self.content_weight() else {
             return 0;
         };
@@ -793,6 +801,14 @@ impl BundleContentsImpl {
             self.items.insert(0, split);
         }
         true
+    }
+
+    /// Returns what a slot did not take of an item just extracted. The capacity and book
+    /// rules are not asked: it was inside a moment ago, and refusing it here would delete it.
+    pub fn put_back(&mut self, stack: crate::item_stack::ItemStack) {
+        if !stack.is_empty() {
+            self.items.insert(0, stack);
+        }
     }
 
     pub fn try_extract(&mut self) -> Option<crate::item_stack::ItemStack> {
