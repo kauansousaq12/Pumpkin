@@ -287,6 +287,13 @@ impl AnvilScreenHandler {
         if !input.is_empty() && can_store_enchantments(&input) {
             let mut result = input.clone();
             let addition = self.inventory.get_stack(1);
+            // The second item is consumed: its `custom_data` mark, such as an expiry date, would
+            // be gone while its enchantments stayed on the first one.
+            if addition.has_data_component(DataComponent::CustomData) {
+                self.inventory.set_stack(2, ItemStack::EMPTY.clone());
+                self.set_repair_cost(0);
+                return;
+            }
             let mut enchantments = get_enchantments_for_crafting(&result);
             tax += input.get_repair_cost() as i64 + addition.get_repair_cost() as i64;
             self.repair_item_count_cost.store(0, Ordering::Relaxed);
