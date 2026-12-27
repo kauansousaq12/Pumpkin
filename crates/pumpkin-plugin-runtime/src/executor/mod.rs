@@ -2,6 +2,7 @@ mod driver;
 mod guest_scope;
 mod jobs;
 mod native_export;
+mod usage;
 
 use std::{
     future::Future,
@@ -36,6 +37,7 @@ use crate::{
 pub use self::{
     guest_scope::{LegacyGuestScope, StoreDataMut},
     jobs::StoreFuture,
+    usage::StoreUsage,
 };
 
 const STORE_QUEUE_CAPACITY: usize = 64;
@@ -77,6 +79,12 @@ where
     #[must_use]
     pub fn driver_join(&self) -> DriverJoin {
         self.shared.lifecycle.subscribe()
+    }
+
+    /// What this Store's plugin has used since it was loaded.
+    #[must_use]
+    pub fn usage(&self) -> StoreUsage {
+        StoreUsage::default()
     }
 
     /// Queues a short synchronous operation on the Store data. Once accepted,

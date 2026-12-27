@@ -1955,3 +1955,92 @@ fn driver_failure(state: DriverState) -> Option<Arc<DriverError>> {
         _ => None,
     }
 }
+
+fn busy(duration: Duration) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < duration {
+        std::hint::spin_loop();
+    }
+}
+
+async fn usage_store() -> LegacyStore<TestHostState> {
+    let spawner = Arc::new(TestSpawner {
+        runtime: tokio::runtime::Handle::current(),
+    });
+    LegacyStore::start(test_store(), LegacySyncReentry::new(), spawner)
+        .await
+        .expect("start test Store driver")
+}
+
+/// The answer of a call reaches its caller while the driver is still in the poll that produced it,
+/// and that poll is only added when it ends.
+async fn settled(executor: &LegacyStore<TestHostState>) -> super::StoreUsage {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    executor.usage()
+}
+
+/// Only the time the plugin holds a thread counts, not the time it waits for an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_counts_work_and_not_waiting() {
+    let executor = usage_store().await;
+    let idle = settled(&executor).await;
+    assert_eq!(idle.calls, 0);
+
+    executor
+        .call_guest(|_| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(())
+            })
+        })
+        .await
+        .expect("waiting call");
+    let waited = settled(&executor).await;
+    assert_eq!(waited.calls, 1);
+    assert!(
+        waited.busy.saturating_sub(idle.busy) < Duration::from_millis(100),
+        "{waited:?}"
+    );
+
+    executor
+        .call_guest(|_| {
+            Box::pin(async {
+                busy(Duration::from_millis(100));
+                Ok(())
+            })
+        })
+        .await
+        .expect("busy call");
+    let worked = settled(&executor).await;
+    assert_eq!(worked.calls, 2);
+    assert!(
+        worked.busy.saturating_sub(waited.busy) >= Duration::from_millis(100),
+        "{worked:?}"
+    );
+    executor.discard();
+}
+
+/// Work that reaches the store without a guest call runs in the same driver and counts too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_counts_work_outside_a_guest_call_and_per_store() {
+    let executor = usage_store().await;
+    let other = usage_store().await;
+
+    executor
+        .run_with_accessor(|_| {
+            Box::pin(async {
+                busy(Duration::from_millis(100));
+                Ok(())
+            })
+        })
+        .await
+        .expect("accessor job");
+
+    let used = settled(&executor).await;
+    assert!(used.busy >= Duration::from_millis(100), "{used:?}");
+    assert_eq!(used.calls, 0);
+    // A new store, as after a reload, starts from nothing.
+    assert!(other.usage().busy < Duration::from_millis(100));
+    executor.discard();
+    other.discard();
+}
