@@ -522,6 +522,53 @@ mod view_tests {
         Ok(())
     }
 
+    /// Where a boat driven by the player of [`walled`] ends after moving it to `x`.
+    fn boat_after_move(mode: MovementCheck, x: f64) -> TestResult<f64> {
+        let (server, player) = walled(mode)?;
+        let world = player.world();
+        let start = player.get_entity().pos.load();
+        let boat: Arc<dyn EntityBase> = Arc::new(BoatEntity::new(Entity::new(
+            world.clone(),
+            start,
+            &EntityType::OAK_BOAT,
+        )));
+        world.spawn_entity(boat.clone());
+        assert!(
+            boat.get_entity()
+                .add_passenger(boat.clone(), player.clone() as Arc<dyn EntityBase>)
+        );
+        let ClientPlatform::Java(client) = player.client.as_ref() else {
+            return Err("not a Java client".into());
+        };
+        // Mounting sends the player to the seat.
+        *player.awaiting_teleport.lock().unwrap() = None;
+        client
+            .last_vehicle_id
+            .store(Some(boat.get_entity().entity_id));
+        client.vehicle_first_good_pos.store(start);
+        client.handle_move_vehicle(
+            &player,
+            &SMoveVehicle {
+                x,
+                y: start.y,
+                z: start.z,
+                yaw: 0.0,
+                pitch: 0.0,
+                on_ground: true,
+            },
+            &server,
+        );
+        Ok(boat.get_entity().pos.load().x)
+    }
+
+    #[tokio::test]
+    async fn a_vehicle_does_not_go_through_a_wall() -> TestResult<()> {
+        assert_eq!(boat_after_move(MovementCheck::Correct, 6.5)?, 2.5);
+        assert_eq!(boat_after_move(MovementCheck::Correct, 3.0)?, 3.0);
+        assert_eq!(boat_after_move(MovementCheck::Log, 6.5)?, 6.5);
+        Ok(())
+    }
+
     const PORTAL: BlockPos = BlockPos::new(0, 63, 0);
 
     /// The player steps into the End's exit portal on two ticks.
