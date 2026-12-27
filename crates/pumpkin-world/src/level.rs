@@ -2236,6 +2236,82 @@ mod tests {
         level
     }
 
+    /// `count` chunks, each with four sections that have random ticks: grass with one stone
+    /// block in the first, so the section is read, and one grass block in the other three.
+    fn random_tick_level(folder: &TempDir, count: i32) -> (Arc<Level>, FxHashSet<Vector2<i32>>) {
+        let level = tick_test_level(folder, &[]);
+        let grass = pumpkin_data::Block::GRASS_BLOCK.default_state.id;
+        let side = count.isqrt().max(1);
+        let mut active = FxHashSet::default();
+        for i in 0..count {
+            let pos = Vector2::new(i % side, i / side);
+            let chunk = ChunkData::empty_sync(pos.x, pos.y);
+            for section in 0..4 {
+                chunk
+                    .section
+                    .set_block_no_heightmap_update(3, section * 16 + 3, 3, grass);
+            }
+            level.loaded_chunks.insert(pos, chunk);
+            active.insert(pos);
+        }
+        (level, active)
+    }
+
+    #[tokio::test]
+    async fn random_ticks_sample_every_chunk_in_the_order_of_the_set() {
+        let folder = TempDir::new().unwrap();
+        let (level, active) = random_tick_level(&folder, 300);
+        // Every block of one section of each chunk ticks, so each sample there counts.
+        let grass = pumpkin_data::Block::GRASS_BLOCK.default_state.id;
+        for pos in &active {
+            let chunk = level.loaded_chunks.get(pos).unwrap().value().clone();
+            for x in 0..16 {
+                for y in 0..16 {
+                    for z in 0..16 {
+                        chunk
+                            .section
+                            .set_block_no_heightmap_update(x, 64 + y, z, grass);
+                    }
+                }
+            }
+        }
+        let mut ticks = TickData::default();
+        level.get_tick_data(&mut ticks, &active, 3);
+
+        let full = |tick: &&RandomTickSample| {
+            let y = tick.position.0.y - level.loaded_chunks.get(&Vector2::new(0, 0)).unwrap().section.min_y;
+            (64..80).contains(&y)
+        };
+        let chunks: Vec<_> = ticks
+            .random_ticks
+            .iter()
+            .filter(full)
+            .map(|tick| tick.position.chunk_position())
+            .collect();
+        let expected: Vec<_> = active.iter().flat_map(|&pos| [pos; 3]).collect();
+        assert_eq!(chunks, expected);
+        level.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "benchmark, run with --release --ignored --nocapture"]
+    #[expect(clippy::print_stderr, reason = "the benchmark reports its timings")]
+    async fn random_tick_bench() {
+        let folder = TempDir::new().unwrap();
+        let (level, active) = random_tick_level(&folder, 12_800);
+        let mut ticks = TickData::default();
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            level.get_tick_data(&mut ticks, &active, 3);
+        }
+        eprintln!(
+            "[random-tick-bench] {} chunks: {:.2} ms/tick",
+            active.len(),
+            started.elapsed().as_secs_f64() * 10.0
+        );
+        level.shutdown().await;
+    }
+
     /// Fluids only tick once the eight chunks around theirs are loaded.
     fn load_with_neighbours(level: &Level, pos: Vector2<i32>) {
         for (dx, dz) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))) {
