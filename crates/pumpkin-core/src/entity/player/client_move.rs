@@ -1,8 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use crate::block::entities::piston::PistonBlockEntity;
+use pumpkin_config::MovementCheck;
 use pumpkin_data::BlockDirection;
+use pumpkin_data::attributes::Attributes;
 use pumpkin_data::translation;
 use pumpkin_protocol::bedrock::client::CMovePlayer;
 use pumpkin_protocol::java::client::play::{
@@ -11,10 +14,11 @@ use pumpkin_protocol::java::client::play::{
 };
 use pumpkin_protocol::java::server::play::SPlayerInput;
 use pumpkin_util::GameMode;
-use pumpkin_util::math::{vector3::Vector3, wrap_degrees};
+use pumpkin_util::math::{position::BlockPos, vector3::Vector3, wrap_degrees};
 use pumpkin_util::text::TextComponent;
+use tracing::info;
 
-use crate::entity::{EntityBase, MoverType};
+use crate::entity::{Entity, EntityBase, MoverType};
 use crate::net::{ClientPlatform, DisconnectReason};
 use crate::plugin::player::player_input::PlayerInputEvent;
 use crate::plugin::player::player_move::PlayerMoveEvent;
@@ -22,9 +26,10 @@ use crate::plugin::player::player_toggle_flight_event::PlayerToggleFlightEvent;
 use crate::plugin::player::player_toggle_sneak_event::PlayerToggleSneakEvent;
 use crate::plugin::player::player_toggle_sprint_event::PlayerToggleSprintEvent;
 use crate::server::Server;
-use crate::world::chunker;
+use crate::world::{World, chunker};
 
 use super::Player;
+use super::move_check;
 use super::statistics::StatisticCategory;
 
 /// One client move this tick, from Java `ServerboundMovePlayerPacket` or Bedrock `PlayerAuthInput`.
@@ -43,6 +48,45 @@ pub enum ClientMoveOutcome {
     Applied,
     Rejected,
     Ignored,
+}
+
+/// What the server's blocks say about a move a client claims.
+pub(crate) enum CheckedPath {
+    Clear,
+    /// An absent chunk reads as air: nothing to judge the path with.
+    Unloaded,
+    /// How far the collision lets the entity go.
+    Blocked(Vector3<f64>),
+}
+
+/// Checks `delta` for `entity`, the player or the vehicle they drive.
+pub(crate) fn check_path(
+    world: &World,
+    entity: &Entity,
+    caller: &dyn EntityBase,
+    delta: Vector3<f64>,
+) -> CheckedPath {
+    let old_box = entity.bounding_box.load();
+    let path = old_box.stretch(delta).expand_all(1.0);
+    let (min, max) = (path.min_block_pos(), path.max_block_pos());
+    if !world.has_chunks_at(min.0.x, min.0.z, max.0.x, max.0.z) {
+        return CheckedPath::Unloaded;
+    }
+    let allowed = entity.collided_movement(delta, caller);
+    let into_block = || {
+        let old = old_box.expand_all(-1.0e-5);
+        let new = old_box.shift(delta).expand_all(-1.0e-5);
+        world
+            .get_block_collisions(new, caller)
+            .0
+            .iter()
+            .any(|block| !block.intersects(&old))
+    };
+    if move_check::collided(delta, allowed) || into_block() {
+        CheckedPath::Blocked(allowed)
+    } else {
+        CheckedPath::Clear
+    }
 }
 
 impl Player {
@@ -252,6 +296,13 @@ impl Player {
 
         if let Some(pos) = target
             && pos != last_pos
+            && let Some(outcome) = self.check_client_move(server, requested, last_pos, pos)
+        {
+            return outcome;
+        }
+
+        if let Some(pos) = target
+            && pos != last_pos
             && server.plugin_manager.has_handlers::<PlayerMoveEvent>()
         {
             let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) else {
@@ -277,6 +328,12 @@ impl Player {
         let pos = target.unwrap_or(last_pos);
         let was_on_ground = entity.on_ground.load(Ordering::Relaxed);
         entity.set_pos(pos);
+        self.move_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .window
+            .leave_at(pos);
+        self.watch_speed(server, last_pos, pos);
 
         let delta = Vector3::new(pos.x - last_pos.x, pos.y - last_pos.y, pos.z - last_pos.z);
         let distance = last_pos.squared_distance_to_vec(&pos).sqrt();
@@ -368,6 +425,165 @@ impl Player {
         ClientMoveOutcome::Applied
     }
 
+    /// The movement rules of vanilla `handleMovePlayer`, before the move is applied.
+    /// `Some` when the move was refused and must not go on.
+    fn check_client_move(
+        &self,
+        server: &Arc<Server>,
+        requested: ClientMove,
+        from: Vector3<f64>,
+        to: Vector3<f64>,
+    ) -> Option<ClientMoveOutcome> {
+        let mode = server.basic_config.movement_check;
+        if mode == MovementCheck::Off || self.is_spectator() {
+            return None;
+        }
+        let entity = self.get_entity();
+        let correct = mode == MovementCheck::Correct;
+
+        // In bed only the view moves.
+        if self.sleeping_since.load().is_some() {
+            if !correct {
+                return None;
+            }
+            self.apply_and_broadcast_look(requested);
+            return Some(ClientMoveOutcome::Ignored);
+        }
+
+        let gliding = entity.is_fall_flying() || self.living_entity.is_auto_spin_attack();
+        let velocity = entity.velocity.load();
+        let too_fast = {
+            let mut state = self
+                .move_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.before_move(from);
+            state.window.too_fast(to, velocity, gliding)
+        };
+        if too_fast {
+            self.report_bad_move(server, "too fast", from, to);
+            return correct.then(|| self.correct_move(requested, from));
+        }
+
+        match check_path(&self.world(), entity, self, to - from) {
+            CheckedPath::Clear => None,
+            CheckedPath::Unloaded => correct.then(|| self.correct_move(requested, from)),
+            CheckedPath::Blocked(allowed) => {
+                self.report_bad_move(server, "through a block", from, to);
+                // To what the server's collision allows, so a block the client cannot see
+                // lets them slide instead of holding them.
+                correct.then(|| self.correct_move(requested, from + allowed))
+            }
+        }
+    }
+
+    /// Puts the player at `position` and tells their client; the move goes no further.
+    fn correct_move(&self, requested: ClientMove, position: Vector3<f64>) -> ClientMoveOutcome {
+        let entity = self.get_entity();
+        let from = entity.pos.load();
+        if position != from {
+            entity.set_pos(position);
+            self.move_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .window
+                .leave_at(position);
+            self.broadcast_client_move(from, position, requested.on_ground, true, false);
+        }
+        self.apply_and_broadcast_look(requested);
+        self.reject_client_move();
+        ClientMoveOutcome::Rejected
+    }
+
+    /// The third account: the average horizontal speed over a window, only reported.
+    fn watch_speed(&self, server: &Server, from: Vector3<f64>, to: Vector3<f64>) {
+        if server.basic_config.movement_check == MovementCheck::Off {
+            return;
+        }
+        let entity = self.get_entity();
+        let may_fly = self
+            .abilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allow_flying;
+        let now = Instant::now();
+        if may_fly
+            || self.is_spectator()
+            || entity.is_fall_flying()
+            || self.living_entity.is_auto_spin_attack()
+        {
+            self.excuse_speed();
+            return;
+        }
+        let distance = (to.x - from.x).hypot(to.z - from.z);
+        let world = self.world();
+        // Jumping on ice, the block under the feet is often one further down.
+        let on_ice = [0.5, 1.5].into_iter().any(|below| {
+            let block = BlockPos::floored_v(to.add_raw(0.0, -below, 0.0));
+            world.get_block(&block).slipperiness > 0.6
+        });
+        let attribute = self
+            .living_entity
+            .get_attribute_value(&Attributes::MOVEMENT_SPEED);
+        let over = {
+            let mut state = self
+                .move_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.is_excused(now) {
+                return;
+            }
+            state
+                .speed
+                .add(now, distance, move_check::speed_limit(attribute, on_ice))
+        };
+        if let Some((speed, limit)) = over {
+            self.report_bad_move(
+                server,
+                &format!("{speed:.1} of {limit:.1} blocks/s"),
+                from,
+                to,
+            );
+        }
+    }
+
+    pub(crate) fn report_bad_move(
+        &self,
+        server: &Server,
+        rule: &str,
+        from: Vector3<f64>,
+        to: Vector3<f64>,
+    ) {
+        let (packets, count) = {
+            let mut state = self
+                .move_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.report(Instant::now()) {
+                return;
+            }
+            (state.window.packets, state.count)
+        };
+        let tick = server.tick_count.load(Ordering::Relaxed);
+        let last_tick_nanos = server
+            .tick_times_nanos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            [(tick.wrapping_sub(1).rem_euclid(100)) as usize];
+        info!(
+            "movement {rule}: {} from {:.1} {:.1} {:.1} to {:.1} {:.1} {:.1}, moves in tick {packets}, ping {} ms, last tick {} ms, {count} since join",
+            self.gameprofile.name,
+            from.x,
+            from.y,
+            from.z,
+            to.x,
+            to.y,
+            to.z,
+            self.ping.load(Ordering::Relaxed),
+            last_tick_nanos / 1_000_000,
+        );
+    }
+
     /// Vanilla `ServerPlayer.move` for the movers the client runs too: a moving block or a
     /// shulker pushed this player. The server copy moves and watchers see it, so the next client
     /// move continues from here. Java clients run the same move themselves; Bedrock clients get
@@ -390,6 +606,7 @@ impl Player {
         let last_pos = entity.pos.load();
         let pos = last_pos + movement;
         entity.set_pos(pos);
+        self.excuse_speed();
         self.broadcast_client_move(
             last_pos,
             pos,

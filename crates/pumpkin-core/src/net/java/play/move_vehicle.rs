@@ -1,5 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::entity::player::client_move::{CheckedPath, check_path};
+use pumpkin_config::MovementCheck;
 use pumpkin_protocol::java::client::play::CMoveVehicle;
 
 /// Vanilla `handleMoveVehicle` rejects a move beyond this much squared distance over the expected one.
@@ -75,6 +77,22 @@ impl JavaClient {
             );
             self.send_vehicle_position(vehicle_entity);
             return;
+        }
+        let mode = server.basic_config.movement_check;
+        if mode != MovementCheck::Off {
+            let path = check_path(
+                &player.world(),
+                vehicle_entity,
+                vehicle.as_ref(),
+                pos - old_pos,
+            );
+            if let CheckedPath::Blocked(_) = path {
+                player.report_bad_move(server, "vehicle through a block", old_pos, pos);
+            }
+            if mode == MovementCheck::Correct && !matches!(path, CheckedPath::Clear) {
+                self.send_vehicle_position(vehicle_entity);
+                return;
+            }
         }
         let old_y = old_pos.y;
         vehicle_entity.set_pos(pos);
