@@ -588,6 +588,79 @@ mod view_tests {
             Ok(())
         }
 
+        /// Unloads the item's chunk, loads it again and adds what the player holds to what is
+        /// on the floor there.
+        async fn held_plus_floor(world: &Arc<World>, player: &Player, pos: Vector2<i32>) -> u32 {
+            let chunk = world.level.get_entity_chunk(pos).await;
+            world.activate_entity_chunk(&chunk);
+            let floor: u32 = world
+                .entities
+                .load()
+                .iter()
+                .filter(|entity| entity.get_entity().chunk_pos.load() == pos)
+                .filter_map(|entity| entity.get_item_entity())
+                .map(|item| u32::from(item.get_item_stack().lock().unwrap().item_count))
+                .sum();
+            held(player) + floor
+        }
+
+        /// The chunk of `round`, far from the players, with an item on it.
+        fn dropped_far(world: &Arc<World>, round: i32) -> (Vector2<i32>, Arc<ItemEntity>) {
+            let pos = Vector2::new(40 + round, 0);
+            world
+                .level
+                .loaded_chunks
+                .insert(pos, ChunkData::empty_sync(pos.x, pos.y));
+            let at = Vector3::new(f64::from(pos.x) * 16.0 + 8.5, 65.0, 8.5);
+            (pos, dropped(world, at, 7))
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_item_picked_up_while_its_chunk_unloads_stays_one() -> TestResult<()> {
+            let (_server, world, player, _peer) = java_player_with_peer()?;
+            let mut wrong = Vec::new();
+            for round in 0..100_u32 {
+                let (pos, item) = dropped_far(&world, round.cast_signed());
+                let start = Arc::new(std::sync::Barrier::new(2));
+                let pickup = tokio::task::spawn_blocking({
+                    let (player, start) = (player.clone(), start.clone());
+                    move || {
+                        start.wait();
+                        for _ in 0..round * 40 {
+                            std::hint::spin_loop();
+                        }
+                        item.on_player_collision(&player);
+                    }
+                });
+                start.wait();
+                world.remove_entities_in_chunks([pos]).await;
+                pickup.await?;
+                let total = held_plus_floor(&world, &player, pos).await;
+                if total != 7 {
+                    wrong.push((round, total));
+                }
+                player.inventory().clear();
+            }
+            assert!(wrong.is_empty(), "(round, items) {wrong:?}");
+            Ok(())
+        }
+
+        /// The same, with the pickup placed between the chunk's records being written and the
+        /// entity being marked removed.
+        #[tokio::test]
+        async fn an_item_picked_up_in_the_middle_of_an_unload_stays_one() -> TestResult<()> {
+            let (_server, world, player, _peer) = java_player_with_peer()?;
+            let (pos, item) = dropped_far(&world, 0);
+            {
+                let mut unload = std::pin::pin!(world.remove_entities_in_chunks([pos]));
+                assert!(futures::poll!(&mut unload).is_pending(), "no window");
+                item.on_player_collision(&player);
+                unload.await;
+            }
+            assert_eq!(held_plus_floor(&world, &player, pos).await, 7);
+            Ok(())
+        }
+
         #[tokio::test]
         async fn a_dead_mob_drops_its_loot_once() -> TestResult<()> {
             let (_server, world, _player, _peer) = java_player_with_peer()?;
