@@ -428,6 +428,204 @@ mod view_tests {
         Ok(())
     }
 
+    /// What leaves the floor while its chunk unloads goes to the disk or to whoever takes it:
+    /// never both, never neither.
+    mod unload_take {
+        use super::*;
+        use crate::block::entities::hopper::HopperBlockEntity;
+        use crate::entity::{
+            Entity, experience_orb::ExperienceOrbEntity, item::ItemEntity, r#type::from_type,
+        };
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_data::item::Item;
+        use pumpkin_data::item_stack::ItemStack;
+        use pumpkin_inventory::{Clearable, Inventory};
+
+        /// The chunk of `round`, far from the players, and the middle of its floor.
+        fn far(world: &Arc<World>, round: i32) -> (Vector2<i32>, Vector3<f64>) {
+            let pos = Vector2::new(40 + round, 0);
+            world
+                .level
+                .loaded_chunks
+                .insert(pos, ChunkData::empty_sync(pos.x, pos.y));
+            let at = Vector3::new(f64::from(pos.x) * 16.0 + 8.5, 65.0, 8.5);
+            (pos, at)
+        }
+
+        /// Seven diamonds on the floor, ready to be picked up.
+        fn dropped(world: &Arc<World>, at: Vector3<f64>) -> Arc<ItemEntity> {
+            let item = Arc::new(ItemEntity::new_with_velocity(
+                Entity::new(world.clone(), at, &EntityType::ITEM),
+                ItemStack::new(7, &Item::DIAMOND),
+                Vector3::default(),
+                0,
+            ));
+            world.spawn_entity_non_save(item.clone());
+            item
+        }
+
+        fn diamonds(inventory: &dyn Inventory) -> u32 {
+            (0..inventory.size())
+                .map(|slot| inventory.get_stack(slot))
+                .filter(|stack| stack.item.id == Item::DIAMOND.id)
+                .map(|stack| u32::from(stack.item_count))
+                .sum()
+        }
+
+        /// Loads the chunk at `pos` again and counts the diamonds on its floor.
+        async fn floor_after_reload(world: &Arc<World>, pos: Vector2<i32>) -> u32 {
+            let chunk = world.level.get_entity_chunk(pos).await;
+            world.activate_entity_chunk(&chunk);
+            world
+                .entities
+                .load()
+                .iter()
+                .filter(|entity| entity.get_entity().chunk_pos.load() == pos)
+                .filter_map(|entity| entity.get_item_entity())
+                .map(|item| u32::from(item.get_item_stack().lock().unwrap().item_count))
+                .sum()
+        }
+
+        /// Runs `take` with the chunk's records copied and the unload not finished.
+        async fn in_the_middle_of_the_unload(
+            world: &Arc<World>,
+            pos: Vector2<i32>,
+            take: impl FnOnce(),
+        ) {
+            let mut unload = std::pin::pin!(world.remove_entities_in_chunks([pos]));
+            assert!(futures::poll!(&mut unload).is_pending(), "no window");
+            take();
+            unload.await;
+        }
+
+        /// Runs `take` on another thread, later each round, against the unload.
+        async fn against_the_unload(
+            world: &Arc<World>,
+            pos: Vector2<i32>,
+            round: u32,
+            take: impl FnOnce() + Send + 'static,
+        ) -> TestResult<()> {
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let taker = tokio::task::spawn_blocking({
+                let start = start.clone();
+                move || {
+                    start.wait();
+                    for _ in 0..round * 40 {
+                        std::hint::spin_loop();
+                    }
+                    take();
+                }
+            });
+            start.wait();
+            world.remove_entities_in_chunks([pos]).await;
+            taker.await?;
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_player_in_the_middle_of_an_unload_gets_nothing_twice() -> TestResult<()> {
+            let (_server, world, player, _peer) = java_player_with_peer()?;
+            let (pos, at) = far(&world, 0);
+            let item = dropped(&world, at);
+            in_the_middle_of_the_unload(&world, pos, || item.on_player_collision(&player)).await;
+            let total =
+                diamonds(player.inventory().as_ref()) + floor_after_reload(&world, pos).await;
+            assert_eq!(total, 7);
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_player_racing_an_unload_keeps_the_count() -> TestResult<()> {
+            let (_server, world, player, _peer) = java_player_with_peer()?;
+            let mut wrong = Vec::new();
+            for round in 0..100_u32 {
+                let (pos, at) = far(&world, round.cast_signed());
+                let item = dropped(&world, at);
+                let taker = player.clone();
+                against_the_unload(&world, pos, round, move || item.on_player_collision(&taker))
+                    .await?;
+                let total =
+                    diamonds(player.inventory().as_ref()) + floor_after_reload(&world, pos).await;
+                if total != 7 {
+                    wrong.push((round, total));
+                }
+                player.inventory().clear();
+            }
+            assert!(wrong.is_empty(), "(round, items) {wrong:?}");
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_hopper_in_the_middle_of_an_unload_gets_nothing_twice() -> TestResult<()> {
+            let (_server, world, _player, _peer) = java_player_with_peer()?;
+            let (pos, at) = far(&world, 0);
+            let item = dropped(&world, at);
+            let hopper = HopperBlockEntity::new(BlockPos::new(8, 64, 8));
+            in_the_middle_of_the_unload(&world, pos, || {
+                HopperBlockEntity::pickup_item_entity(&hopper, &item);
+            })
+            .await;
+            assert_eq!(diamonds(&hopper) + floor_after_reload(&world, pos).await, 7);
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_hopper_racing_an_unload_keeps_the_count() -> TestResult<()> {
+            let (_server, world, _player, _peer) = java_player_with_peer()?;
+            let mut wrong = Vec::new();
+            for round in 0..100_u32 {
+                let (pos, at) = far(&world, round.cast_signed());
+                let item = dropped(&world, at);
+                let hopper = Arc::new(HopperBlockEntity::new(BlockPos::new(8, 64, 8)));
+                let into = hopper.clone();
+                against_the_unload(&world, pos, round, move || {
+                    HopperBlockEntity::pickup_item_entity(into.as_ref(), &item);
+                })
+                .await?;
+                let total = diamonds(hopper.as_ref()) + floor_after_reload(&world, pos).await;
+                if total != 7 {
+                    wrong.push((round, total));
+                }
+            }
+            assert!(wrong.is_empty(), "(round, items) {wrong:?}");
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_mob_in_the_middle_of_an_unload_gets_nothing_twice() -> TestResult<()> {
+            let (_server, world, _player, _peer) = java_player_with_peer()?;
+            let (pos, at) = far(&world, 0);
+            let item = dropped(&world, at);
+            let cow = from_type(&EntityType::COW, AT_HOME, &world, Uuid::new_v4());
+            let living = cow.get_living_entity().ok_or("not living")?;
+            let mut taken = None;
+            in_the_middle_of_the_unload(&world, pos, || {
+                taken = living.pick_up_from(&item, 7, |ground| ground.split(7));
+            })
+            .await;
+            assert!(taken.is_none());
+            assert_eq!(floor_after_reload(&world, pos).await, 7);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn an_orb_in_the_middle_of_an_unload_gives_nothing_twice() -> TestResult<()> {
+            let (_server, world, player, _peer) = java_player_with_peer()?;
+            let (pos, at) = far(&world, 0);
+            let orb = Arc::new(ExperienceOrbEntity::new(
+                Entity::new(world.clone(), at, &EntityType::EXPERIENCE_ORB),
+                3,
+            ));
+            world.spawn_entity_non_save(orb.clone());
+            *player.experience_pick_up_delay.lock().unwrap() = 0;
+            in_the_middle_of_the_unload(&world, pos, || orb.on_player_collision(&player)).await;
+            assert_eq!(player.experience_points.load(Ordering::Relaxed), 0);
+            Ok(())
+        }
+
+        const AT_HOME: Vector3<f64> = Vector3::new(8.5, 65.0, 8.5);
+    }
+
     const PORTAL: BlockPos = BlockPos::new(0, 63, 0);
 
     /// The player steps into the End's exit portal on two ticks.
