@@ -279,6 +279,7 @@ mod tests {
     records!(EntityDamageByEntityEvent, "damage");
 
     #[tokio::test(flavor = "multi_thread")]
+    #[expect(clippy::too_many_lines)]
     async fn a_lingering_cloud_and_its_damage_name_the_thrower()
     -> Result<(), Box<dyn std::error::Error>> {
         // Thrown by someone who is not in the world, then by a dispenser.
@@ -292,25 +293,25 @@ mod tests {
                 .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
             let throwers = Arc::new(Throwers::default());
             let manager = &server.plugin_manager;
-            let priority = crate::plugin::EventPriority::Normal;
+            let normal = || crate::plugin::EventPriority::Normal;
             manager.register_blocking::<PotionSplashEvent, _>(
                 Arc::clone(&throwers),
-                priority,
+                normal(),
                 None,
             );
             manager.register_blocking::<LingeringPotionSplashEvent, _>(
                 Arc::clone(&throwers),
-                priority,
+                normal(),
                 None,
             );
             manager.register_blocking::<AreaEffectCloudApplyEvent, _>(
                 Arc::clone(&throwers),
-                priority,
+                normal(),
                 None,
             );
             manager.register_blocking::<EntityDamageByEntityEvent, _>(
                 Arc::clone(&throwers),
-                priority,
+                normal(),
                 None,
             );
 

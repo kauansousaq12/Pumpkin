@@ -495,11 +495,11 @@ mod tests {
         assert_eq!(count_charges(), 0);
         tick(17);
         assert_eq!(count_charges(), 1);
-        let owner = world
-            .entities
-            .load()
-            .iter()
-            .find_map(|entity| entity.get_projectile_owner().and_then(|owner| owner.uuid()));
+        let owner = world.entities.load().iter().find_map(|entity| {
+            entity
+                .get_projectile_owner()
+                .and_then(crate::entity::projectile::owner::ProjectileOwner::uuid)
+        });
         assert_eq!(owner, Some(breeze.get_entity().entity_uuid));
         for time in 18..=22 {
             tick(time);
