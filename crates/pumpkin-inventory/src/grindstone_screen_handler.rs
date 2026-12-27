@@ -241,6 +241,10 @@ impl GrindstoneScreenHandler {
         if input.item_count <= 1 && additional.item_count <= 1 {
             let has_both_items = !input.is_empty() && !additional.is_empty();
             if has_both_items {
+                // Same rule as the anvil: the second item's `custom_data` would be lost.
+                if additional.has_data_component(DataComponent::CustomData) {
+                    return ItemStack::EMPTY.clone();
+                }
                 Self::merge_items(input, additional)
             } else {
                 let item = if input.is_empty() { additional } else { input };
