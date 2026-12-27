@@ -198,6 +198,7 @@ impl EntityBase for LingeringPotionEntity {
                 block_pos,
                 stack.item.registry_key.to_string(),
             );
+            event.shooter_uuid = self.thrown.owner.uuid();
             event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
                 return;
@@ -220,8 +221,170 @@ impl EntityBase for LingeringPotionEntity {
             20,
             -0.5,
             -100,
+            // The cloud's harm and help are the thrower's.
+            self.thrown.owner.uuid(),
         );
 
         world.spawn_entity(cloud);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use pumpkin_data::{
+        BlockDirection, data_component::DataComponent, data_component_impl::PotionContentsImpl,
+        dimension::Dimension, entity::EntityType, item::Item, item_stack::ItemStack,
+        potion::Potion,
+    };
+    use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
+    use pumpkin_world::chunk::ChunkData;
+
+    use crate::entity::projectile::{ProjectileHit, splash_potion::SplashPotionEntity};
+    use crate::entity::{Entity, EntityBase, ai::test_support, passive::axolotl::AxolotlEntity};
+    use crate::plugin::api::events::entity::{
+        area_effect_cloud_apply::AreaEffectCloudApplyEvent,
+        entity_damage_by_entity::EntityDamageByEntityEvent,
+        lingering_potion_splash::LingeringPotionSplashEvent, potion_splash::PotionSplashEvent,
+    };
+    use crate::server::Server;
+
+    use super::LingeringPotionEntity;
+
+    #[derive(Default)]
+    struct Throwers(Mutex<Vec<(&'static str, Option<uuid::Uuid>)>>);
+
+    macro_rules! records {
+        ($event:ty, $name:literal) => {
+            impl crate::plugin::EventRwHandler<$event> for Throwers {
+                fn handle<'a>(
+                    &'a self,
+                    _server: &'a Arc<Server>,
+                    event: &'a mut $event,
+                ) -> crate::plugin::BoxFuture<'a, ()> {
+                    Box::pin(async move {
+                        self.0
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(($name, event.shooter_uuid));
+                    })
+                }
+            }
+        };
+    }
+    records!(PotionSplashEvent, "splash");
+    records!(LingeringPotionSplashEvent, "lingering");
+    records!(AreaEffectCloudApplyEvent, "cloud");
+    records!(EntityDamageByEntityEvent, "damage");
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lingering_cloud_and_its_damage_name_the_thrower()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Thrown by someone who is not in the world, then by a dispenser.
+        for thrown in [true, false] {
+            let folder = tempfile::tempdir()?;
+            let server = test_support::server(&folder).await?;
+            let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+            world
+                .level
+                .loaded_chunks
+                .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+            let throwers = Arc::new(Throwers::default());
+            let manager = &server.plugin_manager;
+            let priority = crate::plugin::EventPriority::Normal;
+            manager.register_blocking::<PotionSplashEvent, _>(
+                Arc::clone(&throwers),
+                priority,
+                None,
+            );
+            manager.register_blocking::<LingeringPotionSplashEvent, _>(
+                Arc::clone(&throwers),
+                priority,
+                None,
+            );
+            manager.register_blocking::<AreaEffectCloudApplyEvent, _>(
+                Arc::clone(&throwers),
+                priority,
+                None,
+            );
+            manager.register_blocking::<EntityDamageByEntityEvent, _>(
+                Arc::clone(&throwers),
+                priority,
+                None,
+            );
+
+            let at = |x, kind| Entity::new(world.clone(), Vector3::new(x, 64.0, 2.0), kind);
+            let thrower = at(8.0, &EntityType::PLAYER);
+            let expected = thrown.then_some(thrower.entity_uuid);
+            world.spawn_entity(AxolotlEntity::new(at(2.0, &EntityType::AXOLOTL)));
+            let harming = ItemStack::new_with_component(
+                1,
+                &Item::LINGERING_POTION,
+                vec![(
+                    DataComponent::PotionContents,
+                    Some(Box::new(PotionContentsImpl {
+                        potion_id: Some(i32::from(Potion::HARMING.id)),
+                        custom_color: None,
+                        custom_effects: Vec::new(),
+                        custom_name: None,
+                    }) as Box<_>),
+                )],
+            );
+            let potion = at(2.0, &EntityType::LINGERING_POTION);
+            let lingering = if thrown {
+                LingeringPotionEntity::new_shot(potion, &thrower)
+            } else {
+                LingeringPotionEntity::new(potion)
+            };
+            lingering.set_item_stack(harming.clone());
+            lingering.on_hit(ProjectileHit::Block {
+                pos: BlockPos(Vector3::new(2, 63, 2)),
+                face: BlockDirection::Up,
+                hit_pos: Vector3::new(2.0, 64.0, 2.0),
+                normal: Vector3::new(0.0, 1.0, 0.0),
+                world_border: false,
+            });
+            let cloud = world
+                .entities
+                .load()
+                .iter()
+                .find(|entity| entity.get_entity().entity_type == &EntityType::AREA_EFFECT_CLOUD)
+                .cloned()
+                .ok_or("No cloud")?;
+            for _ in 0..40 {
+                cloud.tick(cloud.as_ref(), &server);
+            }
+
+            let splash =
+                SplashPotionEntity::new_shot(at(2.0, &EntityType::SPLASH_POTION), &thrower);
+            *splash
+                .item_stack
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = harming;
+            splash.on_hit(ProjectileHit::Block {
+                pos: BlockPos(Vector3::new(2, 63, 2)),
+                face: BlockDirection::Up,
+                hit_pos: Vector3::new(2.0, 64.0, 2.0),
+                normal: Vector3::new(0.0, 1.0, 0.0),
+                world_border: false,
+            });
+
+            let seen = throwers
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            for name in ["lingering", "cloud", "damage"] {
+                let first = seen.iter().find(|(event, _)| *event == name);
+                assert_eq!(first, Some(&(name, expected)), "{thrown}: {seen:?}");
+            }
+            assert!(
+                seen.contains(&("splash", Some(thrower.entity_uuid))),
+                "{seen:?}"
+            );
+            server.shutdown().await;
+        }
+        Ok(())
     }
 }
