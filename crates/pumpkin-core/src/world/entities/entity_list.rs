@@ -127,11 +127,18 @@ impl EntityList {
         let mut pending = self.lock();
         for id in ids {
             let version = self.version.load(Ordering::Acquire);
+            self.queued();
             index.removed(version, id);
             pending.push(Change::Remove(id));
             self.version.store(version + 1, Ordering::Release);
         }
         self.flush(&mut pending);
+    }
+
+    /// Marks the list dirty before the change becomes visible through the index (a new
+    /// version): whoever sees the change in a lookup then reads a list that has it.
+    fn queued(&self) {
+        self.dirty.store(true, Ordering::Release);
     }
 
     /// Folds the queued changes into the published list with one copy.
