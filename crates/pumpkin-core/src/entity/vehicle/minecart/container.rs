@@ -260,7 +260,7 @@ pub fn open(
         });
     }
 
-    player
+    let opened = player
         .open_handled_screen(
             &MinecartScreenFactory {
                 inventory: inventory.clone(),
@@ -269,7 +269,11 @@ pub fn open(
             },
             None,
         )
-        .is_some()
+        .is_some();
+    if opened {
+        player.set_open_container_cart(entity.entity_id);
+    }
+    opened
 }
 
 /// Vanilla `AbstractMinecartContainer.applyNaturalSlowdown`: fuller carts roll further.

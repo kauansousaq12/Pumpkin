@@ -736,6 +736,9 @@ pub struct Player {
     pub open_container: AtomicCell<Option<u64>>,
     /// The block position of the currently open container screen (if any).
     pub open_container_pos: AtomicCell<Option<BlockPos>>,
+    /// The world the open container is in and, for a cart, its entity. `None` for a screen
+    /// with nothing in the world behind it, such as one a plugin opens.
+    open_container_origin: AtomicCell<Option<(Uuid, Option<i32>)>>,
     /// Sync id and Bedrock equipment slot of an open mount screen.
     bedrock_mount_screen: AtomicCell<Option<(u8, usize)>>,
     /// The village position where Raid Omen was triggered.
@@ -1105,6 +1108,7 @@ impl Player {
             fall_fly_ticks: AtomicI32::new(0),
             open_container: AtomicCell::new(None),
             open_container_pos: AtomicCell::new(None),
+            open_container_origin: AtomicCell::new(None),
             bedrock_mount_screen: AtomicCell::new(None),
             raid_omen_position: AtomicCell::new(None),
             entered_lava_pos: AtomicCell::new(None),
@@ -3775,7 +3779,8 @@ impl Player {
             drop(current_screen_handler_guard);
             let is_invalid = current_screen_handler
                 .try_lock()
-                .is_ok_and(|screen_handler| !screen_handler.can_use(self));
+                .is_ok_and(|screen_handler| !screen_handler.can_use(self))
+                || !self.is_open_container_in_reach();
 
             if is_invalid {
                 if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
@@ -6523,6 +6528,32 @@ impl Player {
         }) < d * d
     }
 
+    /// Vanilla's `stillValid`: the opened block or cart must stay in this world and in reach.
+    #[must_use]
+    pub fn is_open_container_in_reach(&self) -> bool {
+        let Some((world_uuid, cart)) = self.open_container_origin.load() else {
+            return true;
+        };
+        let world = self.world();
+        world.uuid == world_uuid
+            && match cart {
+                Some(id) => world.entities.load().iter().any(|entity| {
+                    entity.get_entity().entity_id == id
+                        && self.can_interact_with_entity(entity.as_ref(), 4.0)
+                }),
+                None => self
+                    .open_container_pos
+                    .load()
+                    .is_none_or(|pos| self.can_interact_with_block_at(&pos, 4.0)),
+            }
+    }
+
+    /// Ties the screen just opened to the cart it shows.
+    pub(crate) fn set_open_container_cart(&self, entity_id: i32) {
+        self.open_container_origin
+            .store(Some((self.world().uuid, Some(entity_id))));
+    }
+
     #[must_use]
     pub fn may_build(&self) -> bool {
         self.abilities.lock().is_ok_and(|a| a.allow_modify_world)
@@ -8432,6 +8463,7 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             self.player_screen_handler.clone();
         self.open_container_pos.store(None);
+        self.open_container_origin.store(None);
         self.bedrock_mount_screen.store(None);
 
         // Spawn callbacks can close the player's current menu.
@@ -8610,6 +8642,8 @@ impl Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = screen_handler;
             self.open_container_pos.store(block_pos);
+            self.open_container_origin
+                .store(block_pos.map(|_| (self.world().uuid, None)));
             Some(self.screen_handler_sync_id.load(Ordering::Relaxed))
         } else {
             if self.is_spectator() {
@@ -8730,6 +8764,7 @@ impl Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = screen_handler;
         self.open_container_pos.store(None);
+        self.open_container_origin.store(None);
         true
     }
 
@@ -8786,6 +8821,7 @@ impl Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = screen_handler;
         self.open_container_pos.store(None);
+        self.open_container_origin.store(None);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -8812,7 +8848,8 @@ impl Player {
 
             let b = screen_handler.get_behaviour();
             let sync_id = b.sync_id;
-            let can_use = screen_handler.can_use(self.as_ref());
+                .is_ok_and(|screen_handler| !screen_handler.can_use(self))
+                || !self.is_open_container_in_reach();
             let is_slot_valid = screen_handler.is_slot_valid(i32::from(packet.slot));
             let available_slots = b.slots.len();
 
@@ -8839,6 +8876,8 @@ impl Player {
             )
         };
 
+                .is_ok_and(|screen_handler| !screen_handler.can_use(self))
+                || !self.is_open_container_in_reach();
         let slot = packet.slot;
         let raw_slot = slot; // For now raw_slot == slot, as we don't have separate view/inventory indexing yet
         let hotbar_button = if matches!(packet.mode, SlotActionType::Swap) {
@@ -11272,6 +11311,62 @@ impl InventoryPlayer for Player {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_container_left_behind_closes_and_a_screen_without_one_stays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::block::blocks::ender_chest::EnderChestScreenFactory;
+        use crate::entity::{EntityBase, ai::test_support};
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
+        let other = server.create_world("arena".into(), world.dimension.clone());
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Looter")?;
+        let home = Vector3::new(0.5, 64.0, 0.5);
+        let chest = BlockPos::new(1, 64, 0);
+        let factory = EnderChestScreenFactory {
+            inventory: player.ender_chest_inventory().clone(),
+            tracker: None,
+        };
+        let is_open = || {
+            !std::sync::Arc::ptr_eq(
+                &*player.current_screen_handler.lock().unwrap(),
+                &(player.player_screen_handler.clone() as _),
+            )
+        };
+        let open_at = |pos| {
+            player.living_entity.entity.set_pos(home);
+            assert!(player.open_handled_screen(&factory, pos).is_some());
+            player.tick(&server);
+            assert!(is_open());
+        };
+
+        open_at(Some(chest));
+        player.living_entity.entity.set_pos(Vector3::new(200.5, 64.0, 0.5));
+        player.tick(&server);
+        assert!(!is_open(), "walked away");
+
+        open_at(Some(chest));
+        player.living_entity.entity.set_world(other);
+        player.tick(&server);
+        assert!(!is_open(), "same place, other world");
+        player.living_entity.entity.set_world(world.clone());
+
+        open_at(Some(chest));
+        player.set_open_container_cart(i32::MAX);
+        player.tick(&server);
+        assert!(!is_open(), "the cart is gone");
+
+        // What a plugin opens has no block behind it.
+        open_at(None);
+        player.living_entity.entity.set_pos(Vector3::new(200.5, 64.0, 0.5));
+        player.tick(&server);
+        assert!(is_open());
+
+        server.shutdown().await;
+        Ok(())
+    }
+
     use super::{
         Player, bedrock_container_slot, bedrock_container_type, read_last_death_location,
         read_root_vehicle, write_last_death_location, write_root_vehicle,
