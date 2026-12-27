@@ -721,6 +721,14 @@ impl BundleContentsImpl {
         if !Self::can_item_be_in_bundle(stack) {
             return 0;
         }
+        // With a book limit set, books stay out of bundles, and a bundle already holding
+        // one only gives items back.
+        if crate::book_cargo::LIMIT.load(std::sync::atomic::Ordering::Relaxed) > 0
+            && (crate::book_cargo::holds_book(stack)
+                || self.items.iter().any(crate::book_cargo::holds_book))
+        {
+            return 0;
+        }
         let Some(current) = self.content_weight() else {
             return 0;
         };

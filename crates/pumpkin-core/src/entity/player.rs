@@ -9154,12 +9154,25 @@ impl Player {
                 .load(Ordering::Relaxed) as i32);
 
         screen_handler.disable_sync();
+        // Forget what hoppers were refused on this thread before this click.
+        let _ = pumpkin_data::book_cargo::take_refused();
         screen_handler.on_slot_click(
             i32::from(slot),
             i32::from(packet.button),
             packet.mode.clone(),
             self.as_ref(),
         );
+        if pumpkin_data::book_cargo::take_refused() {
+            let message = &server
+                .advanced_config
+                .networking
+                .java
+                .book_size
+                .container_full_message;
+            if !message.is_empty() {
+                self.send_system_message_raw(&TextComponent::text(message.clone()), true);
+            }
+        }
 
         for (key, value) in packet.array_of_changed_slots {
             screen_handler.set_received_hash(key as usize, value);

@@ -93,7 +93,8 @@ fn book_size_and_allowance(pages: &[&str], config: &BookSizeConfig) -> (i64, i64
     let mut size = 0i64;
     let mut allowed = i64::from(config.page_max);
     for page in pages {
-        size += page.len() as i64;
+        // As saved: a control character takes six bytes there.
+        size += pumpkin_data::book_cargo::text_weight(page) as i64;
         // Java's `String.length()` counts UTF-16 code units.
         let length = page.encode_utf16().count();
         let multi_byte_characters = page.encode_utf16().filter(|&unit| unit > 127).count();

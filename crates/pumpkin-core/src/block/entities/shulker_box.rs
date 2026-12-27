@@ -386,10 +386,21 @@ impl Inventory for ShulkerBoxBlockEntity {
         pumpkin_inventory::update_locked_stack(&self.items, slot, update)
     }
 
-    fn is_valid_slot_for(&self, _slot: usize, stack: &ItemStack) -> bool {
-        !stack
+    fn is_valid_slot_for(&self, slot: usize, stack: &ItemStack) -> bool {
+        if stack
             .item
             .has_tag(&pumpkin_data::tag::Item::MINECRAFT_SHULKER_BOXES)
+        {
+            return false;
+        }
+        let Some(limit) = pumpkin_data::book_cargo::limit_for(stack) else {
+            return true;
+        };
+        let items = self
+            .items
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pumpkin_data::book_cargo::fits(items.as_slice(), slot, stack, limit)
     }
 
     fn is_sided(&self) -> bool {

@@ -261,6 +261,10 @@ impl Server {
         crate::command::set_broadcast_console_to_ops(
             advanced_config.commands.broadcast_console_to_ops,
         );
+        pumpkin_data::book_cargo::LIMIT.store(
+            advanced_config.networking.java.book_size.container_max as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         let world_path = basic_config.get_world_path();
         save_point::replay_journal(&world_path, &advanced_config.world.chunk).await?;
