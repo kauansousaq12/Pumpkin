@@ -152,7 +152,10 @@ impl Ticker {
                 );
             }
 
-            server.update_tick_times(tick_duration_nanos);
+            // MSPT, TPS and `/tick` cover the whole cycle, end-of-tick handlers included, so a
+            // handler reading them sees the previous tick's. The wait below is computed from the
+            // schedule, not from this figure.
+            server.update_tick_times(elapsed_nanos(base) - tick_start_nanos);
 
             if server.stop_token.is_cancelled() {
                 break 'ticker;
