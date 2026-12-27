@@ -104,10 +104,13 @@ mod view_tests {
     };
 
     use crate::entity::player::client_move::{ClientMove, ClientMoveOutcome};
+    use crate::entity::{Entity, vehicle::boat::BoatEntity};
     use arc_swap::ArcSwap;
     use pumpkin_config::{
         AdvancedConfiguration, BasicConfiguration, MovementCheck, TelemetryConfig,
     };
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_protocol::java::server::play::SMoveVehicle;
     use std::time::Duration;
 
     use pumpkin_data::Block;
@@ -348,6 +351,92 @@ mod view_tests {
         players
             .iter()
             .any(|p| p.gameprofile.id == player.gameprofile.id)
+    }
+
+    /// Vanilla only counts a player in the air as floating while they are not going down, so
+    /// a long honest fall is not kicked for flying.
+    #[tokio::test]
+    async fn a_falling_player_is_not_floating_and_a_hovering_one_is() -> TestResult<()> {
+        let (server, world, player, _peer) = java_player_with_peer()?;
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        // The test player joins in creative, which may fly.
+        player.abilities.lock().unwrap().allow_flying = false;
+        player.set_client_loaded(true);
+        player.get_entity().set_pos(Vector3::new(8.5, 200.0, 8.5));
+        let ClientPlatform::Java(client) = player.client.as_ref() else {
+            return Err("not a Java client".into());
+        };
+        let move_to = |y: f64| {
+            player.apply_client_move(
+                &server,
+                ClientMove {
+                    position: Some(Vector3::new(8.5, y, 8.5)),
+                    yaw: None,
+                    pitch: None,
+                    head_yaw: None,
+                    on_ground: false,
+                    horizontal_collision: false,
+                },
+            );
+            client.client_is_floating.load(Ordering::Relaxed)
+        };
+        assert!(!move_to(199.0), "falling");
+        assert!(move_to(199.0), "standing still in the air");
+        assert!(move_to(198.98), "sinking slower than a fall");
+        assert!(move_to(199.5), "going up");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_falling_vehicle_is_not_floating_and_a_hovering_one_is() -> TestResult<()> {
+        let (server, world, player, _peer) = java_player_with_peer()?;
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let start = Vector3::new(8.5, 200.0, 8.5);
+        player.get_entity().set_pos(start);
+        let boat: Arc<dyn EntityBase> = Arc::new(BoatEntity::new(Entity::new(
+            world.clone(),
+            start,
+            &EntityType::OAK_BOAT,
+        )));
+        world.spawn_entity(boat.clone());
+        assert!(
+            boat.get_entity()
+                .add_passenger(boat.clone(), player.clone() as Arc<dyn EntityBase>)
+        );
+        let ClientPlatform::Java(client) = player.client.as_ref() else {
+            return Err("not a Java client".into());
+        };
+        // Mounting sends the player to the seat.
+        *player.awaiting_teleport.lock().unwrap() = None;
+        client
+            .last_vehicle_id
+            .store(Some(boat.get_entity().entity_id));
+        client.vehicle_first_good_pos.store(start);
+        let move_to = |y: f64| {
+            client.handle_move_vehicle(
+                &player,
+                &SMoveVehicle {
+                    x: start.x,
+                    y,
+                    z: start.z,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    on_ground: false,
+                },
+                &server,
+            );
+            client.client_vehicle_is_floating.load(Ordering::Relaxed)
+        };
+        assert!(!move_to(199.0), "falling");
+        assert!(move_to(199.0), "standing still in the air");
+        assert!(move_to(199.5), "going up");
+        Ok(())
     }
 
     /// A player standing at (2.5, 65, 8.5) on a stone floor, with a wall at x = 4.
