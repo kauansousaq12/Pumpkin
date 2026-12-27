@@ -223,6 +223,19 @@ pub struct AdvancedConfiguration {
 
 /// Basic configuration for core server settings.
 ///
+/// `off` skips the movement checks, `log` only reports, `correct` also sends the player back.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MovementCheck {
+    /// No check.
+    Off,
+    /// The move goes through, with a line in the log.
+    #[default]
+    Log,
+    /// The player is sent back.
+    Correct,
+}
+
 /// Covers edition support, world, networking, gameplay rules, and security options.
 #[derive(Serialize, Deserialize, toml_spanner::Toml)]
 #[serde(default)]
@@ -284,6 +297,9 @@ pub struct BasicConfiguration {
     #[serde(alias = "allow-flight", alias = "allow_flight")]
     #[toml(default = Self::default().allow_flight, alias = "allow-flight")]
     pub allow_flight: bool,
+    /// What the server does with a move that is too fast or goes through blocks.
+    #[toml(default = Self::default().movement_check, with = crate::toml_adapters::serde_value)]
+    pub movement_check: MovementCheck,
     /// The radius of the spawn protection area around the world spawn point.
     /// Players without operator privileges cannot break or place blocks within this radius.
     /// Set to 0 to disable spawn protection.
@@ -324,6 +340,7 @@ impl Default for BasicConfiguration {
             enforce_whitelist: false,
             accepts_transfers: true,
             allow_flight: false,
+            movement_check: MovementCheck::Log,
             spawn_protection: 16,
             status_contact_details: String::new(),
             initial_enabled_packs: vec!["vanilla".to_string()],

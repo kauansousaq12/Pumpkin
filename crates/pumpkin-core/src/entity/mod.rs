@@ -2908,11 +2908,30 @@ impl Entity {
     }
 
     /// Block collisions, then stepping up onto what was hit.
-    #[expect(clippy::float_cmp)]
     pub(crate) fn adjust_movement_for_collisions(
         &self,
         movement: Vector3<f64>,
         caller: &dyn EntityBase,
+    ) -> Vector3<f64> {
+        self.move_against_world(movement, caller, true)
+    }
+
+    /// [`Self::adjust_movement_for_collisions`], step up included, without writing ground,
+    /// support or collision flags.
+    pub(crate) fn collided_movement(
+        &self,
+        movement: Vector3<f64>,
+        caller: &dyn EntityBase,
+    ) -> Vector3<f64> {
+        self.move_against_world(movement, caller, false)
+    }
+
+    #[expect(clippy::float_cmp)]
+    fn move_against_world(
+        &self,
+        movement: Vector3<f64>,
+        caller: &dyn EntityBase,
+        record: bool,
     ) -> Vector3<f64> {
         let was_on_ground = self.on_ground.load(Ordering::SeqCst);
         let bounding_box = self.bounding_box.load();
@@ -2925,9 +2944,14 @@ impl Entity {
             caller,
         );
         // A horizontal push keeps the ground and support reported by the controlling client.
-        let update_ground = movement.y != 0.0 || !caller.is_client_authoritative();
-        let movement_step =
-            self.collide_bounding_box(movement, caller, &entity_colliders, update_ground);
+        let update_ground =
+            record && (movement.y != 0.0 || !caller.is_client_authoritative());
+        let movement_step = if record {
+            self.collide_bounding_box(movement, caller, &entity_colliders, update_ground)
+        } else {
+            self.collide_with_entities(movement, caller, &entity_colliders)
+                .movement
+        };
 
         let horizontal_collision = movement.x != movement_step.x || movement.z != movement_step.z;
         let on_ground_after_collision = movement.y != movement_step.y && movement.y < 0.0;
@@ -2990,10 +3014,12 @@ impl Entity {
                         .flatten();
                     self.supporting_block_pos.store(supporting);
                 }
-                self.horizontal_collision.store(
-                    movement.x != stepped.x || movement.z != stepped.z,
-                    Ordering::SeqCst,
-                );
+                if record {
+                    self.horizontal_collision.store(
+                        movement.x != stepped.x || movement.z != stepped.z,
+                        Ordering::SeqCst,
+                    );
+                }
                 return stepped;
             }
         }

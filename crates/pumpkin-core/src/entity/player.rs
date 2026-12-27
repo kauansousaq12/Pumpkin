@@ -2,6 +2,7 @@ use crate::world::portal::TeleportTransition;
 pub mod advancement;
 mod carried_items;
 pub mod client_move;
+pub mod move_check;
 pub mod client_push;
 mod shoulders;
 pub mod simulated_player;
@@ -785,6 +786,7 @@ pub struct Player {
     pub(crate) world_change: tokio::sync::Mutex<()>,
     /// The pending teleport information, including the teleport ID and target location.
     pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
+    pub(crate) move_check: Mutex<move_check::MoveState>,
     /// The coordinates of the chunk section the player is currently watching.
     pub watched_section: AtomicCell<Cylindrical>,
     /// The last time the player performed an action (for idle timeout).
@@ -1101,6 +1103,7 @@ impl Player {
             gameprofile,
             client,
             awaiting_teleport: Mutex::new(None),
+            move_check: Mutex::default(),
             breath_manager: BreathManager::default(),
             // TODO: Load this from previous instance
             hunger_manager: HungerManager::default(),
@@ -3637,6 +3640,11 @@ impl Player {
             client.tick_network_latency(self);
         }
         self.tick_shoulders();
+        self.move_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .window
+            .restart(self.living_entity.entity.pos.load());
         self.living_entity.report_equipment_changes(self);
 
         // Vanilla ServerGamePacketListenerImpl#tick: floating player and vehicle kicks.

@@ -104,7 +104,10 @@ mod view_tests {
     };
 
     use arc_swap::ArcSwap;
-    use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
+    use crate::entity::player::client_move::{ClientMove, ClientMoveOutcome};
+    use pumpkin_config::{
+        AdvancedConfiguration, BasicConfiguration, MovementCheck, TelemetryConfig,
+    };
     use std::time::Duration;
 
     use pumpkin_data::Block;
@@ -175,6 +178,14 @@ mod view_tests {
     fn java_player_in(
         dimension: &Dimension,
     ) -> TestResult<(TestServer, Arc<World>, Arc<Player>, Peer)> {
+        java_player_checked(dimension, MovementCheck::Log)
+    }
+
+    /// [`java_player_in`] with `movement_check` set.
+    fn java_player_checked(
+        dimension: &Dimension,
+        movement_check: MovementCheck,
+    ) -> TestResult<(TestServer, Arc<World>, Arc<Player>, Peer)> {
         let directory = tempfile::tempdir()?;
         let basic = BasicConfiguration {
             default_level_name: directory
@@ -184,6 +195,7 @@ mod view_tests {
                 .into_owned(),
             allow_nether: *dimension == Dimension::THE_NETHER,
             allow_end: *dimension == Dimension::THE_END,
+            movement_check,
             ..Default::default()
         };
         let mut advanced = AdvancedConfiguration::default();
@@ -336,6 +348,86 @@ mod view_tests {
         players
             .iter()
             .any(|p| p.gameprofile.id == player.gameprofile.id)
+    }
+
+    /// A player standing at (2.5, 65, 8.5) on a stone floor, with a wall at x = 4.
+    fn walled(mode: MovementCheck) -> TestResult<(TestServer, Arc<Player>)> {
+        let (server, world, player, _peer) = java_player_checked(&Dimension::OVERWORLD, mode)?;
+        for x in -1..=1 {
+            for z in -1..=1 {
+                world
+                    .level
+                    .loaded_chunks
+                    .insert(Vector2::new(x, z), ChunkData::empty_sync(x, z));
+            }
+        }
+        for x in 0..16 {
+            world.set_block_state(
+                &BlockPos::new(x, 64, 8),
+                Block::STONE.default_state.id,
+                BlockFlags::empty(),
+            );
+        }
+        for y in 65..68 {
+            world.set_block_state(
+                &BlockPos::new(4, y, 8),
+                Block::STONE.default_state.id,
+                BlockFlags::empty(),
+            );
+        }
+        player.set_client_loaded(true);
+        player.get_entity().set_pos(Vector3::new(2.5, 65.0, 8.5));
+        Ok((server, player))
+    }
+
+    fn step(server: &TestServer, player: &Player, x: f64, y: f64) -> (ClientMoveOutcome, f64) {
+        let movement = ClientMove {
+            position: Some(Vector3::new(x, y, 8.5)),
+            yaw: None,
+            pitch: None,
+            head_yaw: None,
+            on_ground: true,
+            horizontal_collision: false,
+        };
+        let outcome = player.apply_client_move(server, movement);
+        (outcome, player.get_entity().pos.load().x)
+    }
+
+    #[tokio::test]
+    async fn a_move_through_a_wall_stops_at_it() -> TestResult<()> {
+        let (server, player) = walled(MovementCheck::Correct)?;
+        let (outcome, x) = step(&server, &player, 6.5, 65.0);
+        assert_eq!(outcome, ClientMoveOutcome::Rejected);
+        assert!((x - 3.7).abs() < 1.0e-3, "x = {x}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_jump_of_many_blocks_goes_back() -> TestResult<()> {
+        let (server, player) = walled(MovementCheck::Correct)?;
+        let (outcome, x) = step(&server, &player, -13.0, 65.0);
+        assert_eq!((outcome, x), (ClientMoveOutcome::Rejected, 2.5));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn walking_is_not_corrected() -> TestResult<()> {
+        let (server, player) = walled(MovementCheck::Correct)?;
+        for x in [2.8, 3.1, 3.4, 3.7] {
+            assert_eq!(step(&server, &player, x, 65.0), (ClientMoveOutcome::Applied, x));
+        }
+        assert!(!player.is_awaiting_teleport());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_logging_lets_the_move_through() -> TestResult<()> {
+        let (server, player) = walled(MovementCheck::Log)?;
+        assert_eq!(
+            step(&server, &player, 6.5, 65.0),
+            (ClientMoveOutcome::Applied, 6.5)
+        );
+        Ok(())
     }
 
     const PORTAL: BlockPos = BlockPos::new(0, 63, 0);

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use crate::block::entities::piston::PistonBlockEntity;
+use pumpkin_config::MovementCheck;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::translation;
 use pumpkin_protocol::bedrock::client::CMovePlayer;
@@ -13,6 +15,7 @@ use pumpkin_protocol::java::server::play::SPlayerInput;
 use pumpkin_util::GameMode;
 use pumpkin_util::math::{vector3::Vector3, wrap_degrees};
 use pumpkin_util::text::TextComponent;
+use tracing::info;
 
 use crate::entity::{EntityBase, MoverType};
 use crate::net::{ClientPlatform, DisconnectReason};
@@ -25,6 +28,7 @@ use crate::server::Server;
 use crate::world::chunker;
 
 use super::Player;
+use super::move_check;
 use super::statistics::StatisticCategory;
 
 /// One client move this tick, from Java `ServerboundMovePlayerPacket` or Bedrock `PlayerAuthInput`.
@@ -252,6 +256,13 @@ impl Player {
 
         if let Some(pos) = target
             && pos != last_pos
+            && let Some(outcome) = self.check_client_move(server, requested, last_pos, pos)
+        {
+            return outcome;
+        }
+
+        if let Some(pos) = target
+            && pos != last_pos
             && server.plugin_manager.has_handlers::<PlayerMoveEvent>()
         {
             let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) else {
@@ -277,6 +288,11 @@ impl Player {
         let pos = target.unwrap_or(last_pos);
         let was_on_ground = entity.on_ground.load(Ordering::Relaxed);
         entity.set_pos(pos);
+        self.move_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .window
+            .leave_at(pos);
 
         let delta = Vector3::new(pos.x - last_pos.x, pos.y - last_pos.y, pos.z - last_pos.z);
         let distance = last_pos.squared_distance_to_vec(&pos).sqrt();
@@ -364,6 +380,124 @@ impl Player {
         self.progress_motion(delta);
 
         ClientMoveOutcome::Applied
+    }
+
+    /// The movement rules of vanilla `handleMovePlayer`, before the move is applied.
+    /// `Some` when the move was refused and must not go on.
+    fn check_client_move(
+        &self,
+        server: &Arc<Server>,
+        requested: ClientMove,
+        from: Vector3<f64>,
+        to: Vector3<f64>,
+    ) -> Option<ClientMoveOutcome> {
+        let mode = server.basic_config.movement_check;
+        if mode == MovementCheck::Off || self.is_spectator() {
+            return None;
+        }
+        let entity = self.get_entity();
+        let correct = mode == MovementCheck::Correct;
+
+        // In bed only the view moves.
+        if self.sleeping_since.load().is_some() {
+            if !correct {
+                return None;
+            }
+            self.apply_and_broadcast_look(requested);
+            return Some(ClientMoveOutcome::Ignored);
+        }
+
+        let gliding = entity.is_fall_flying() || self.living_entity.is_auto_spin_attack();
+        let velocity = entity.velocity.load();
+        let too_fast = {
+            let mut state = self
+                .move_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.window.follow(from);
+            state.window.too_fast(to, velocity, gliding)
+        };
+        if too_fast {
+            self.report_bad_move(server, "too fast", from, to);
+            return correct.then(|| self.correct_move(requested, from));
+        }
+
+        // An absent chunk reads as air: nothing to judge the path with.
+        let world = self.world();
+        let old_box = entity.bounding_box.load();
+        let delta = to - from;
+        let path = old_box.stretch(delta).expand_all(1.0);
+        let (min, max) = (path.min_block_pos(), path.max_block_pos());
+        if !world.has_chunks_at(min.0.x, min.0.z, max.0.x, max.0.z) {
+            return correct.then(|| self.correct_move(requested, from));
+        }
+
+        let allowed = entity.collided_movement(delta, self);
+        let into_block = || {
+            let old = old_box.expand_all(-1.0e-5);
+            let new = old_box.shift(delta).expand_all(-1.0e-5);
+            world
+                .get_block_collisions(new, self)
+                .0
+                .iter()
+                .any(|block| !block.intersects(&old))
+        };
+        if move_check::collided(delta, allowed) || into_block() {
+            self.report_bad_move(server, "through a block", from, to);
+            // To what the server's collision allows, so a block the client cannot see
+            // lets them slide instead of holding them.
+            return correct.then(|| self.correct_move(requested, from + allowed));
+        }
+        None
+    }
+
+    /// Puts the player at `position` and tells their client; the move goes no further.
+    fn correct_move(&self, requested: ClientMove, position: Vector3<f64>) -> ClientMoveOutcome {
+        let entity = self.get_entity();
+        let from = entity.pos.load();
+        if position != from {
+            entity.set_pos(position);
+            self.move_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .window
+                .leave_at(position);
+            self.broadcast_client_move(from, position, requested.on_ground, true, false);
+        }
+        self.apply_and_broadcast_look(requested);
+        self.reject_client_move();
+        ClientMoveOutcome::Rejected
+    }
+
+    fn report_bad_move(&self, server: &Server, rule: &str, from: Vector3<f64>, to: Vector3<f64>) {
+        let (packets, count) = {
+            let mut state = self
+                .move_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.report(Instant::now()) {
+                return;
+            }
+            (state.window.packets, state.count)
+        };
+        let tick = server.tick_count.load(Ordering::Relaxed);
+        let last_tick_nanos = server
+            .tick_times_nanos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            [(tick.wrapping_sub(1).rem_euclid(100)) as usize];
+        info!(
+            "movement {rule}: {} from {:.1} {:.1} {:.1} to {:.1} {:.1} {:.1}, moves in tick {packets}, ping {} ms, last tick {} ms, {count} since join",
+            self.gameprofile.name,
+            from.x,
+            from.y,
+            from.z,
+            to.x,
+            to.y,
+            to.z,
+            self.ping.load(Ordering::Relaxed),
+            last_tick_nanos / 1_000_000,
+        );
     }
 
     /// Vanilla `ServerPlayer.move` for the movers the client runs too: a moving block or a
