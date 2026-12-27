@@ -15750,6 +15750,20 @@ interface server {
         unload-world: async func(name: string) -> result<_, string>;
         /// Saves all players, player advancements, and loaded worlds to disk.
         save-all: async func() -> result<_, string>;
+        /// Sends the same packets to many players, each packet built once for all of them.
+        ///
+        /// A packet is its id followed by its body, for the current protocol version, and does not
+        /// fire `PacketSentEvent`. An invalid id or body disconnects the client that receives it:
+        /// getting it right is the plugin's job. Order is kept per player, also relative to
+        /// `send-raw-packet-data-unobserved`. A repeated id receives once.
+        ///
+        /// Returns who did NOT receive: gone, not a Java client, not in play, or with more than
+        /// 1 MiB still waiting to be written. Such a player gets none of the packets; the plugin must
+        /// send them the whole state later, never only a change. The call does not wait.
+        ///
+        /// Errors, with nothing sent: more than 1000 ids or 2048 packets, an empty packet or one
+        /// over 32767 bytes, more than 1 MiB in total, or no `packet.send` permission.
+        send-raw-packets: func(players: list<uuid>, packets: list<list<u8>>) -> result<list<uuid>, string>;
         /// Returns a list of all online players in a specific world.
         get-players-in-world: func(world-ref: %world) -> list<player>;
         /// Returns the number of online players in a specific world.

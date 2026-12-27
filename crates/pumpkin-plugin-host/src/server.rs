@@ -16,7 +16,7 @@ use pumpkin_core::{
         },
         datapack::dynamic_registry_manager::RegisterEntryError,
     },
-    net::DisconnectReason,
+    net::{DisconnectReason, java::send_packet_batch},
     plugin::permissions,
     server::Server as CoreServer,
 };
@@ -808,6 +808,35 @@ impl Server {
     /// Saves all players, player advancements, and loaded worlds to disk.
     pub async fn save_all(&self) -> Result<(), String> {
         self.0.save_all().await
+    }
+
+    /// Sends the same packets to many players, each packet built once for all of them.
+    ///
+    /// A packet is its id followed by its body, for the current protocol version, and does not
+    /// fire `PacketSentEvent`. An invalid id or body disconnects the client that receives it:
+    /// getting it right is the plugin's job. Order is kept per player, also relative to
+    /// `send-raw-packet-data-unobserved`. A repeated id receives once.
+    ///
+    /// Returns who did NOT receive: gone, not a Java client, not in play, or with more than
+    /// 1 MiB still waiting to be written. Such a player gets none of the packets; the plugin must
+    /// send them the whole state later, never only a change. The call does not wait.
+    ///
+    /// Errors, with nothing sent: more than 1000 ids or 2048 packets, an empty packet or one
+    /// over 32767 bytes, more than 1 MiB in total, or no `packet.send` permission.
+    pub fn send_raw_packets(
+        &self,
+        ctx: &HostContext<'_>,
+        players: Vec<Uuid>,
+        packets: Vec<Vec<u8>>,
+    ) -> Result<Vec<Uuid>, String> {
+        let players = players.into_iter().map(uuid::Uuid::from).collect();
+        let server = &self.0;
+        Ok(
+            send_packet_batch(server, ctx.permissions, players, packets)?
+                .into_iter()
+                .map(Uuid::from)
+                .collect(),
+        )
     }
 
     /// Returns a list of all online players in a specific world.
