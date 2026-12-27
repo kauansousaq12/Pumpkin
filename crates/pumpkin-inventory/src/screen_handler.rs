@@ -1120,6 +1120,8 @@ pub trait ScreenHandler: Send + Sync {
                                     && let Some(bundle) = cursor_stack.get_data_component_mut::<pumpkin_data::data_component_impl::BundleContentsImpl>()
                                 {
                                     bundle.try_insert(&mut taken);
+                                    // Never drop what left the slot.
+                                    bundle.put_back(taken);
                                 }
                             }
                         }
@@ -1130,14 +1132,12 @@ pub trait ScreenHandler: Send + Sync {
                             && let Some(bundle) = cursor_stack.get_data_component_mut::<pumpkin_data::data_component_impl::BundleContentsImpl>()
                             && let Some(extracted) = bundle.try_extract()
                         {
-                            let mut remainder = if slot.can_insert(&extracted) {
+                            let remainder = if slot.can_insert(&extracted) {
                                 slot.insert_stack(extracted)
                             } else {
                                 extracted
                             };
-                            if !remainder.is_empty() {
-                                bundle.try_insert(&mut remainder);
-                            }
+                            bundle.put_back(remainder);
                         }
                         slot.mark_dirty();
                         return;
