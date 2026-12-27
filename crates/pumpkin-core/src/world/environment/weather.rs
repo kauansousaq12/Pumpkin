@@ -511,7 +511,7 @@ impl World {
         let subject_id = subject.get_entity().entity_id;
         for other in self
             .entity_index
-            .query(self.entities.load_full(), support_box)
+            .query(&self.entities, support_box)
         {
             if other.get_entity().entity_id != subject_id && other.is_collidable(Some(subject)) {
                 let other_bb = other.get_entity().bounding_box.load();

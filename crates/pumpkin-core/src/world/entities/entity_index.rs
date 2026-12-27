@@ -784,7 +784,7 @@ mod tests {
             &EntityType::WARDEN,
             &EntityType::ENDER_DRAGON,
         ];
-        let mut seed = 0x5eed_u64;
+        let mut seed = 0x5eedu64;
         let mut random = move |below: u64| {
             seed = seed
                 .wrapping_mul(6_364_136_223_846_793_005)
