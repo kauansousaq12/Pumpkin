@@ -3809,6 +3809,10 @@ impl World {
                             }
                             None => None,
                         };
+                        let moving = player.world_change.lock().await;
+                        if player.leaving.load(Ordering::SeqCst) {
+                            return;
+                        }
                         if self.remove_player(player, false).await.is_none() {
                             return;
                         }
@@ -3820,6 +3824,7 @@ impl World {
                             new_list.push(player.clone());
                             new_list
                         });
+                        drop(moving);
                         drop(between);
                         destination.update_sleeping_player_list();
                     }

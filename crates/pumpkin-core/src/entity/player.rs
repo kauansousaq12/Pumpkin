@@ -779,6 +779,10 @@ pub struct Player {
     /// Set while a dimension change awaits its teleport confirmation.
     // TODO: vanilla also skips the portal cooldown countdown while this is set.
     pub is_changing_dimension: AtomicBool,
+    /// Set once the player is leaving: no world change starts after it.
+    pub(crate) leaving: AtomicBool,
+    /// Held while a world change has the player in neither list, so leaving waits for it.
+    pub(crate) world_change: tokio::sync::Mutex<()>,
     /// The pending teleport information, including the teleport ID and target location.
     pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
     /// The coordinates of the chunk section the player is currently watching.
@@ -1117,6 +1121,8 @@ impl Player {
             teleport_id_count: AtomicI32::new(0),
             teleport_issued_tick: AtomicI32::new(0),
             is_changing_dimension: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
+            world_change: tokio::sync::Mutex::new(()),
             mining: AtomicBool::new(false),
             mining_pos: Mutex::new(BlockPos::ZERO),
             mining_face: AtomicU8::new(0),
@@ -1701,6 +1707,10 @@ impl Player {
 
     /// Removes the [`Player`] out of the current [`World`].
     pub async fn remove(self: &Arc<Self>) {
+        // A change already under way finishes first; none starts afterwards.
+        self.leaving.store(true, Ordering::SeqCst);
+        drop(self.world_change.lock().await);
+
         if !self
             .current_screen_handler
             .lock()
@@ -5985,6 +5995,10 @@ impl Player {
                     return false;
                 }
                 // Vanilla `ServerPlayer.teleportTo`; the bed belongs to the old world.
+                let moving = self.world_change.lock().await;
+                if self.leaving.load(Ordering::SeqCst) {
+                    return false;
+                }
                 if self.is_sleeping() {
                     self.stop_sleep_in_bed(true, true);
                 }
@@ -6097,6 +6111,7 @@ impl Player {
                     new_list.push(player.clone());
                     new_list
                 });
+                drop(moving);
                 drop(between);
                 new_world.update_sleeping_player_list();
 
