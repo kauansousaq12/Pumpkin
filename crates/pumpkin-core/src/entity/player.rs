@@ -5636,7 +5636,11 @@ impl Player {
         closest_entity
     }
 
-    async fn clean_unwatched_chunks(&self, world: &Arc<World>, chunks: Vec<Vector2<i32>>) {
+    pub(crate) async fn clean_unwatched_chunks(
+        &self,
+        world: &Arc<World>,
+        chunks: Vec<Vector2<i32>>,
+    ) {
         // Cancelling a join must not interrupt an entity save after removal from the registry.
         if self.client.spawn_pending() {
             chunker::schedule_chunk_cleanup(world, chunks);
@@ -5670,7 +5674,7 @@ impl Player {
 
     /// Gives up this player's hold on the chunks it watches in `world`, without awaiting.
     /// Returns the chunks nobody watches any more, for [`Self::clean_unwatched_chunks`].
-    fn release_watched_chunks(&self, world: &Arc<World>) -> Vec<Vector2<i32>> {
+    pub(crate) fn release_watched_chunks(&self, world: &Arc<World>) -> Vec<Vector2<i32>> {
         let radial_chunks = {
             let _sender = self
                 .chunk_sender
@@ -5995,7 +5999,7 @@ impl Player {
                     return false;
                 }
                 // Vanilla `ServerPlayer.teleportTo`; the bed belongs to the old world.
-                let moving = self.world_change.lock().await;
+                // A leaving player keeps bed and vehicle: `remove` records them.
                 if self.leaving.load(Ordering::SeqCst) {
                     return false;
                 }
@@ -6015,6 +6019,12 @@ impl Player {
                 self.last_sent_food.store(u8::MAX, Ordering::Relaxed);
                 self.last_sent_xp.store(-1, Ordering::Relaxed);
                 self.leave_vehicle_and_passengers_for_world_change();
+                // Taken after the bed and dismount events: a handler that moves the player
+                // again would wait for this lock forever.
+                let moving = self.world_change.lock().await;
+                if self.leaving.load(Ordering::SeqCst) {
+                    return false;
+                }
                 let Some(player) = current_world.remove_player(self, false).await else {
                     return false;
                 };
@@ -6111,7 +6121,6 @@ impl Player {
                     new_list.push(player.clone());
                     new_list
                 });
-                drop(moving);
                 drop(between);
                 new_world.update_sleeping_player_list();
 
@@ -6133,6 +6142,7 @@ impl Player {
 
                 // Registered after positioning, so spawns carry the new position.
                 new_world.add_arriving_player(&player);
+                drop(moving);
                 drop(transfer);
 
                 self.send_abilities_update();

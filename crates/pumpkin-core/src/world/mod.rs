@@ -114,6 +114,7 @@ use pumpkin_protocol::bedrock::client::set_actor_data::{
 use pumpkin_protocol::bedrock::client::start_game::{
     BlockProperty, CStartGame, ServerTelemetryData,
 };
+use pumpkin_protocol::java::client::play::CUnloadChunk;
 use pumpkin_protocol::java::client::play::{
     CBlockUpdate, CRespawn, CSetBlockDestroyStage, CWorldEvent, PlayerSpawnData,
 };
@@ -3816,7 +3817,10 @@ impl World {
                         if self.remove_player(player, false).await.is_none() {
                             return;
                         }
-                        player.unload_watched_chunks(self).await;
+                        let released_chunks = player.release_watched_chunks(self);
+                        for chunk in &released_chunks {
+                            player.try_send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y));
+                        }
                         player.change_world_chunks(&self.level, &destination);
                         player.living_entity.entity.set_world(destination.clone());
                         destination.players.rcu(|current_list| {
@@ -3826,6 +3830,7 @@ impl World {
                         });
                         drop(moving);
                         drop(between);
+                        player.clean_unwatched_chunks(self, released_chunks).await;
                         destination.update_sleeping_player_list();
                     }
 
@@ -3942,6 +3947,10 @@ impl World {
         // TODO: difficulty, exp bar, status effect
 
         // Registered after positioning; a same-dimension respawn keeps its client entities.
+        let moving = player.world_change.lock().await;
+        if player.leaving.load(Ordering::SeqCst) {
+            return;
+        }
         if target_world.uuid == self.uuid {
             // Clients never remove a dead entity themselves, so viewers would keep the corpse.
             target_world
@@ -3953,6 +3962,7 @@ impl World {
                 .entity_tracker
                 .repair_respawned_player(player, &target_world);
         }
+        drop(moving);
 
         player
             .living_entity

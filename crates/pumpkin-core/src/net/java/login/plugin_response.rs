@@ -1,5 +1,6 @@
-#[allow(clippy::wildcard_imports)]
 use super::*;
+#[allow(clippy::wildcard_imports)]
+use std::sync::atomic::Ordering;
 
 impl PendingConnection {
     pub async fn handle_plugin_response(
@@ -94,10 +95,41 @@ impl PendingConnection {
         let deadline = tokio::time::Instant::now() + Self::SESSION_EVICTION_TIMEOUT;
         while server.get_player_by_uuid(profile.id).is_some() {
             if tokio::time::Instant::now() >= deadline {
-                return false;
+                // A session that already left but is still listed in a world would keep its
+                // owner out until a restart.
+                if !old_player.leaving.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let _moving = old_player.world_change.lock().await;
+                for world in server.worlds.load().iter() {
+                    world.remove_player(&old_player, false).await;
+                }
+                return server.get_player_by_uuid(profile.id).is_none();
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_session_that_already_left_does_not_keep_its_owner_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.worlds.load()[0].clone();
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Ghost")?;
+        player.leaving.store(true, Ordering::SeqCst);
+        assert!(server.get_player_by_uuid(player.gameprofile.id).is_some());
+
+        assert!(PendingConnection::evict_previous_session(&server, &player.gameprofile).await);
+
+        assert!(server.get_player_by_uuid(player.gameprofile.id).is_none());
+        Ok(())
     }
 }
