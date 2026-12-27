@@ -103,12 +103,12 @@ mod view_tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use arc_swap::ArcSwap;
     use crate::entity::player::client_move::ClientMove;
     use crate::entity::{Entity, vehicle::boat::BoatEntity};
+    use arc_swap::ArcSwap;
+    use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
     use pumpkin_data::entity::EntityType;
     use pumpkin_protocol::java::server::play::SMoveVehicle;
-    use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
     use std::time::Duration;
 
     use pumpkin_data::Block;
@@ -403,7 +403,9 @@ mod view_tests {
         };
         // Mounting sends the player to the seat.
         *player.awaiting_teleport.lock().unwrap() = None;
-        client.last_vehicle_id.store(Some(boat.get_entity().entity_id));
+        client
+            .last_vehicle_id
+            .store(Some(boat.get_entity().entity_id));
         client.vehicle_first_good_pos.store(start);
         let move_to = |y: f64| {
             client.handle_move_vehicle(
