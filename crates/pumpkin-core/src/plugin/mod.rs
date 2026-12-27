@@ -285,6 +285,15 @@ fn insert_handler(handlers: &mut Vec<Arc<dyn DynEventHandler>>, handler: Arc<dyn
     handlers.insert(index, handler);
 }
 
+/// What one plugin has used since it was loaded, see [`PluginManager::plugin_usage`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginUsage {
+    /// Time the plugin held a thread, inside the tick or not.
+    pub busy: Duration,
+    /// Calls into the plugin: events, tasks, commands.
+    pub calls: u64,
+}
+
 /// Plugin loading state
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginState {
@@ -2088,6 +2097,19 @@ impl PluginManager {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         plugins.iter().map(|p| p.metadata.clone()).collect()
+    }
+
+    /// The usage of every loaded plugin that counts it, by name.
+    #[must_use]
+    pub fn plugin_usage(&self) -> Vec<(String, PluginUsage)> {
+        let plugins = self
+            .plugins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plugins
+            .iter()
+            .filter_map(|p| Some((p.metadata.name.clone(), p.instance.as_ref()?.usage()?)))
+            .collect()
     }
 
     /// Every plugin file the manager knows about: running, unloaded, failed or without a loader.

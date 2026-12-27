@@ -23,7 +23,7 @@ use crate::{
 };
 use pumpkin_core::{
     plugin::{
-        Context, Plugin as CorePlugin, PluginFuture, PluginMetadata,
+        Context, Plugin as CorePlugin, PluginFuture, PluginMetadata, PluginUsage,
         loader::{
             HashedPluginData, LoaderError, PluginLoadFuture, PluginLoader, PluginUnloadFuture,
         },
@@ -69,6 +69,14 @@ include!(concat!(env!("OUT_DIR"), "/api_host.rs"));
 struct WasmPluginHandle(Arc<WasmPlugin>);
 
 impl CorePlugin for WasmPluginHandle {
+    fn usage(&self) -> Option<PluginUsage> {
+        let usage = self.0.store.usage();
+        Some(PluginUsage {
+            busy: usage.busy,
+            calls: usage.calls,
+        })
+    }
+
     fn on_load(&self, context: Arc<Context>) -> PluginFuture<'_, Result<(), String>> {
         Box::pin(async move {
             runtime::on_load(&self.0, context)

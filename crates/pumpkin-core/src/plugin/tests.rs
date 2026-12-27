@@ -22,6 +22,10 @@ struct Hooks {
 struct TestPlugin(Arc<Hooks>);
 
 impl Plugin for TestPlugin {
+    fn usage(&self) -> Option<PluginUsage> {
+        Some(TEST_USAGE)
+    }
+
     fn on_load(&self, context: Arc<Context>) -> PluginFuture<'_, Result<(), String>> {
         (self.0.on_load)(context)
     }
@@ -1452,4 +1456,29 @@ fn mspt_includes_the_end_of_tick_handlers() {
 
     assert!(mspt >= 30.0, "mspt {mspt}");
     assert!((45..=62).contains(&ticks), "{ticks} ticks in 3 s");
+}
+
+const TEST_USAGE: PluginUsage = PluginUsage {
+    busy: Duration::from_nanos(7),
+    calls: 1,
+};
+
+#[test]
+fn plugin_usage_lists_only_what_is_loaded_now() {
+    let loader = Arc::new(TestLoader::default());
+    let path = loader.add("counted", ok(), ok());
+    let server = test_server(Arc::clone(&loader));
+    server.runtime.block_on(async {
+        let manager = &server.plugin_manager;
+        assert!(manager.plugin_usage().is_empty());
+        for _ in 0..2 {
+            assert!(manager.try_load_plugin(&server, &path).await.is_ok());
+            assert_eq!(
+                manager.plugin_usage(),
+                [("counted".to_string(), TEST_USAGE)]
+            );
+            assert!(manager.unload_plugin("counted").await.is_ok());
+            assert!(manager.plugin_usage().is_empty());
+        }
+    });
 }

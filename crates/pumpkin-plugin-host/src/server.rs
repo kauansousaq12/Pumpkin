@@ -104,6 +104,14 @@ pub struct OpEntry {
     pub bypasses_player_limit: bool,
 }
 
+/// Time one plugin has held a thread since it was loaded.
+#[api]
+pub struct PluginTime {
+    pub name: String,
+    pub nanos: u64,
+    pub calls: u64,
+}
+
 /// Represents a banned player entry in the ban list.
 #[api]
 pub struct BannedPlayerEntry {
@@ -680,6 +688,23 @@ impl Server {
     #[must_use]
     pub fn get_tps(&self) -> f64 {
         self.0.get_tps()
+    }
+
+    /// Returns the total time each plugin has held a thread since it was loaded, waiting not
+    /// included. Much of it happens outside the tick, so it is not a share of the MSPT and the sum
+    /// can exceed it. A reload starts that plugin over. Native plugins are not listed.
+    #[must_use]
+    pub fn get_plugin_times(&self) -> Vec<PluginTime> {
+        self.0
+            .plugin_manager
+            .plugin_usage()
+            .into_iter()
+            .map(|(name, usage)| PluginTime {
+                name,
+                nanos: usage.busy.as_nanos() as u64,
+                calls: usage.calls,
+            })
+            .collect()
     }
 
     /// Returns a list of all online players across all worlds.

@@ -55,6 +55,11 @@ pub type PluginFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// This trait defines the required methods for a plugin, including hooks for when
 /// the plugin is loaded and unloaded.
 pub trait Plugin: Send + Sync + 'static {
+    /// What the plugin has used since it was loaded. `None` when its loader does not count it.
+    fn usage(&self) -> Option<super::PluginUsage> {
+        None
+    }
+
     /// Asynchronous method called when the plugin is loaded.
     ///
     /// This method initializes the plugin within the server context.
