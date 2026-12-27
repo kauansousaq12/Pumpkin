@@ -126,6 +126,8 @@ impl MoveWindow {
         self.last = position;
     }
 
+    pub const fn end_tick(&mut self) {}
+
     /// Before a client move: a teleport, a push or a new world since the last one restarts.
     pub fn follow(&mut self, current: Vector3<f64>) {
         if current != self.last {
@@ -268,6 +270,50 @@ mod tests {
         window.add(start, 0.0, 9.0);
         window.add(start + Duration::from_millis(100), 1.0, 30.0);
         assert_eq!(window.add(start + Duration::from_secs(2), 30.0, 9.0), None);
+    }
+
+    #[test]
+    fn a_burst_after_silence_is_allowed_for() {
+        let from = Vector3::new(0.0, 64.0, 0.0);
+        let still = Vector3::default();
+        let far = Vector3::new(32.0, 64.0, 0.0);
+        let mut window = MoveWindow::default();
+        for _ in 0..20 {
+            window.end_tick();
+            window.restart(from);
+        }
+        for _ in 0..19 {
+            assert!(!window.too_fast(from, still, true));
+        }
+        assert!(!window.too_fast(far, still, true), "20 ticks of moves at once");
+
+        // Without the silence, a burst counts as one move.
+        window.end_tick();
+        window.restart(from);
+        for _ in 0..19 {
+            window.too_fast(from, still, true);
+        }
+        assert!(window.too_fast(far, still, true));
+    }
+
+    #[test]
+    fn the_rest_of_a_burst_is_allowed_for_in_the_next_tick() {
+        let from = Vector3::new(0.0, 64.0, 0.0);
+        let still = Vector3::default();
+        let mut window = MoveWindow::default();
+        for _ in 0..20 {
+            window.end_tick();
+            window.restart(from);
+        }
+        for _ in 0..12 {
+            assert!(!window.too_fast(from, still, false));
+        }
+        window.end_tick();
+        window.restart(from);
+        for _ in 0..7 {
+            assert!(!window.too_fast(from, still, false));
+        }
+        assert!(!window.too_fast(Vector3::new(25.0, 64.0, 0.0), still, false));
     }
 
     #[test]

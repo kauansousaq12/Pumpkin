@@ -104,7 +104,7 @@ mod view_tests {
     };
 
     use crate::entity::player::client_move::{ClientMove, ClientMoveOutcome};
-    use crate::entity::{Entity, vehicle::boat::BoatEntity};
+    use crate::entity::{Entity, MoverType, vehicle::boat::BoatEntity};
     use arc_swap::ArcSwap;
     use pumpkin_config::{
         AdvancedConfiguration, BasicConfiguration, MovementCheck, TelemetryConfig,
@@ -566,6 +566,41 @@ mod view_tests {
         assert_eq!(boat_after_move(MovementCheck::Correct, 6.5)?, 2.5);
         assert_eq!(boat_after_move(MovementCheck::Correct, 3.0)?, 3.0);
         assert_eq!(boat_after_move(MovementCheck::Log, 6.5)?, 6.5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_player_walks_into_scaffolding() -> TestResult<()> {
+        let (server, player) = walled(MovementCheck::Correct)?;
+        player.world().set_block_state(
+            &BlockPos::new(3, 65, 8),
+            Block::SCAFFOLDING.default_state.id,
+            BlockFlags::empty(),
+        );
+        assert_eq!(
+            step(&server, &player, 3.2, 65.0),
+            (ClientMoveOutcome::Applied, 3.2)
+        );
+        Ok(())
+    }
+
+    /// The server pushes the player at once; their client gets there over the next moves,
+    /// through what is by then the piston head.
+    #[tokio::test]
+    async fn a_client_halfway_through_a_push_is_not_corrected() -> TestResult<()> {
+        let (server, player) = walled(MovementCheck::Correct)?;
+        player.apply_pushed_move(MoverType::Shulker, Vector3::new(0.8, 0.0, 0.0));
+        player.world().set_block_state(
+            &BlockPos::new(2, 65, 8),
+            Block::STONE.default_state.id,
+            BlockFlags::empty(),
+        );
+        assert_eq!(
+            step(&server, &player, 2.9, 65.0),
+            (ClientMoveOutcome::Applied, 2.9)
+        );
+        // Further back than the push started is not part of it.
+        assert_eq!(step(&server, &player, 1.9, 65.0).0, ClientMoveOutcome::Rejected);
         Ok(())
     }
 
