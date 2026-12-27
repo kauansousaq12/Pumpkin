@@ -104,6 +104,7 @@ mod view_tests {
     };
 
     use arc_swap::ArcSwap;
+    use crate::entity::player::client_move::ClientMove;
     use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
     use std::time::Duration;
 
@@ -336,6 +337,43 @@ mod view_tests {
         players
             .iter()
             .any(|p| p.gameprofile.id == player.gameprofile.id)
+    }
+
+    /// Vanilla only counts a player in the air as floating while they are not going down, so
+    /// a long honest fall is not kicked for flying.
+    #[tokio::test]
+    async fn a_falling_player_is_not_floating_and_a_hovering_one_is() -> TestResult<()> {
+        let (server, world, player, _peer) = java_player_with_peer()?;
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        // The test player joins in creative, which may fly.
+        player.abilities.lock().unwrap().allow_flying = false;
+        player.set_client_loaded(true);
+        player.get_entity().set_pos(Vector3::new(8.5, 200.0, 8.5));
+        let ClientPlatform::Java(client) = player.client.as_ref() else {
+            return Err("not a Java client".into());
+        };
+        let move_to = |y: f64| {
+            player.apply_client_move(
+                &server,
+                ClientMove {
+                    position: Some(Vector3::new(8.5, y, 8.5)),
+                    yaw: None,
+                    pitch: None,
+                    head_yaw: None,
+                    on_ground: false,
+                    horizontal_collision: false,
+                },
+            );
+            client.client_is_floating.load(Ordering::Relaxed)
+        };
+        assert!(!move_to(199.0), "falling");
+        assert!(move_to(199.0), "standing still in the air");
+        assert!(move_to(198.98), "sinking slower than a fall");
+        assert!(move_to(199.5), "going up");
+        Ok(())
     }
 
     const PORTAL: BlockPos = BlockPos::new(0, 63, 0);

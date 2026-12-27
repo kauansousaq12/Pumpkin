@@ -312,7 +312,9 @@ impl Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .allow_flying;
-            let floating = !self.is_spectator()
+            // Vanilla `yDist >= -0.03125`: someone going down is falling, not floating.
+            let floating = delta.y >= -0.03125
+                && !self.is_spectator()
                 && !allow_flight
                 && !may_fly
                 && !self
