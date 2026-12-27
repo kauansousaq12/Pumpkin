@@ -70,7 +70,14 @@ impl JavaClient {
             .load()
             .squared_distance_to_vec(&pos);
         let expected_dist = vehicle_entity.velocity.load().length_squared();
-        if moved_dist - expected_dist > MOVED_TOO_QUICKLY_VEHICLE_THRESHOLD_SQ {
+        // Moves held back by lag arrive together.
+        let late = player
+            .move_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .window
+            .count_late();
+        if moved_dist - expected_dist > MOVED_TOO_QUICKLY_VEHICLE_THRESHOLD_SQ * f64::from(late) {
             warn!(
                 "{} (vehicle of {}) moved too quickly!",
                 vehicle_entity.entity_type.resource_name, player.gameprofile.name

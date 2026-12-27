@@ -2,7 +2,7 @@
 
 use super::World;
 use crate::entity::{Entity, EntityBase};
-use pumpkin_data::block_properties::blocks_movement;
+use pumpkin_data::block_properties::{ScaffoldingLikeProperties, blocks_movement};
 use pumpkin_data::fluid::FluidState;
 use pumpkin_data::{Block, BlockStateId, fluid::Fluid};
 use pumpkin_data::{BlockDirection, BlockState, HorizontalFacingExt};
@@ -239,6 +239,14 @@ impl World {
                         collisions.push(shape);
                     }
                 }
+            } else if block == &Block::SCAFFOLDING {
+                for shape in Self::scaffolding_shapes(entity, state, &pos) {
+                    let shape = shape.at_pos(pos);
+                    if shape.intersects(&bounding_box) {
+                        collided = true;
+                        collisions.push(shape);
+                    }
+                }
             } else if block == &Block::LAVA || block == &Block::WATER {
                 if let Some(shape) =
                     Self::liquid_collision_shape_for_entity(entity, self, &pos, state.id)
@@ -281,6 +289,29 @@ impl World {
         }
 
         (collisions, positions)
+    }
+
+    /// Vanilla `ScaffoldingBlock.getCollisionShape`: solid only for who stands on it and
+    /// is not sneaking down; inside it one climbs.
+    fn scaffolding_shapes(
+        entity: &dyn EntityBase,
+        state: &BlockState,
+        pos: &BlockPos,
+    ) -> Vec<BoundingBox> {
+        let entity = entity.get_entity();
+        let feet = entity.bounding_box.load().min.y;
+        let above = |top: i32| feet > f64::from(top) - 1.0e-5;
+        if above(pos.0.y + 1) && !entity.is_sneaking() {
+            return state.get_block_collision_shapes_at(pos).collect();
+        }
+        let props = ScaffoldingLikeProperties::from_state_id(state.id);
+        if props.distance != 0 && props.bottom && above(pos.0.y) {
+            return vec![BoundingBox {
+                min: Vector3::new(0.0, 0.0, 0.0),
+                max: Vector3::new(1.0, 0.125, 1.0),
+            }];
+        }
+        Vec::new()
     }
 
     fn liquid_collision_shape_for_entity(

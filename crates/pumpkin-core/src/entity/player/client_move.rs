@@ -465,6 +465,15 @@ impl Player {
             return correct.then(|| self.correct_move(requested, from));
         }
 
+        let pushed = self
+            .move_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_push(Instant::now(), to);
+        if pushed {
+            return None;
+        }
+
         match check_path(&self.world(), entity, self, to - from) {
             CheckedPath::Clear => None,
             CheckedPath::Unloaded => correct.then(|| self.correct_move(requested, from)),
@@ -607,6 +616,10 @@ impl Player {
         let pos = last_pos + movement;
         entity.set_pos(pos);
         self.excuse_speed();
+        self.move_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Instant::now(), last_pos, pos);
         self.broadcast_client_move(
             last_pos,
             pos,

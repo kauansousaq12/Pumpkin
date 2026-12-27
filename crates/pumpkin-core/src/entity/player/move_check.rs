@@ -10,6 +10,10 @@ const LIMIT_SQ: f64 = 100.0;
 const GLIDING_LIMIT_SQ: f64 = 300.0;
 /// Vanilla "moved wrongly": squared blocks between the claimed and the collided position.
 const COLLIDED_SQ: f64 = 0.0625;
+/// The most silent ticks a burst of moves is credited for: one second of lag.
+const MAX_QUIET: u32 = 20;
+/// How long a client takes to walk the push the server already made.
+const PUSH_TIME: Duration = Duration::from_secs(1);
 
 /// What the checks remember about one player.
 #[derive(Default)]
@@ -21,6 +25,8 @@ pub struct MoveState {
     /// Refused or reported moves since joining.
     pub count: u32,
     pub last_report: Option<Instant>,
+    /// Where the last pushes started and ended, and until when the client may be between.
+    pushed: Option<(Vector3<f64>, Vector3<f64>, Instant)>,
 }
 
 impl MoveState {
@@ -37,7 +43,29 @@ impl MoveState {
         if position != self.window.last {
             self.speed.clear();
         }
+        self.window.end_tick();
         self.window.restart(position);
+    }
+
+    /// The server pushed the player from `from` to `to`.
+    pub fn push(&mut self, now: Instant, from: Vector3<f64>, to: Vector3<f64>) {
+        let start = self
+            .pushed
+            .filter(|&(.., until)| now < until)
+            .map_or(from, |(start, ..)| start);
+        self.pushed = Some((start, to, now + PUSH_TIME));
+    }
+
+    /// Whether `target` lies on the way of a push the client may still be walking.
+    #[must_use]
+    pub fn in_push(&self, now: Instant, target: Vector3<f64>) -> bool {
+        self.pushed.is_some_and(|(from, to, until)| {
+            let within = |a: f64, b: f64, x: f64| x >= a.min(b) - 0.25 && x <= a.max(b) + 0.25;
+            now < until
+                && within(from.x, to.x, target.x)
+                && within(from.y, to.y, target.y)
+                && within(from.z, to.z, target.z)
+        })
     }
 
     /// Momentum the client may keep for a while: no speed average for 3 s.
@@ -114,6 +142,8 @@ pub fn speed_limit(attribute: f64, on_ice: bool) -> f64 {
 pub struct MoveWindow {
     pub first_good: Vector3<f64>,
     pub packets: u32,
+    /// Ticks without a move from the client, spent by the moves that arrive late.
+    quiet: u32,
     /// Where the last client move left the player. Anywhere else means the server moved them.
     last: Vector3<f64>,
 }
@@ -126,7 +156,25 @@ impl MoveWindow {
         self.last = position;
     }
 
-    pub const fn end_tick(&mut self) {}
+    /// A tick ends: with no move it may be lag, and its moves come later.
+    pub fn end_tick(&mut self) {
+        self.quiet = if self.packets == 0 {
+            (self.quiet + 1).min(MAX_QUIET)
+        } else {
+            self.quiet.saturating_sub(self.packets)
+        };
+    }
+
+    /// Counts a vehicle move and tells how many it may stand for: more than one only
+    /// when they were held back.
+    pub const fn count_late(&mut self) -> u32 {
+        self.packets = self.packets.saturating_add(1);
+        if self.packets <= self.quiet {
+            self.packets
+        } else {
+            1
+        }
+    }
 
     /// Before a client move: a teleport, a push or a new world since the last one restarts.
     pub fn follow(&mut self, current: Vector3<f64>) {
@@ -148,8 +196,12 @@ impl MoveWindow {
         gliding: bool,
     ) -> bool {
         self.packets = self.packets.saturating_add(1);
-        // A burst does not multiply the allowance.
-        let packets = if self.packets > 5 { 1 } else { self.packets };
+        // A burst does not multiply the allowance, unless silence came before it.
+        let packets = if self.packets > self.quiet.max(5) {
+            1
+        } else {
+            self.packets
+        };
         let limit = if gliding { GLIDING_LIMIT_SQ } else { LIMIT_SQ };
         (target - self.first_good).length_squared() - velocity.length_squared()
             > limit * f64::from(packets)
