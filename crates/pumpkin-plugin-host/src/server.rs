@@ -1,6 +1,6 @@
 use crate::{
     HostContext, HostResult,
-    common::GameMode,
+    common::{GameMode, Position},
     permission::{Permission, PermissionLevel},
     player::parse_ban_expiry,
     uuid::Uuid,
@@ -102,6 +102,20 @@ pub struct OpEntry {
     pub name: String,
     pub level: PermissionLevel,
     pub bypasses_player_limit: bool,
+}
+
+/// Where an online player is, without a handle to them.
+#[api(since = "0.2.1")]
+pub struct PlayerSnapshot {
+    pub uuid: Uuid,
+    /// The id of the world the player is in, as `world.get-id` gives it. The three dimensions of
+    /// a world share it: `dimension` tells them apart.
+    pub world: String,
+    /// As `world.get-dimension` gives it.
+    pub dimension: String,
+    pub position: Position,
+    pub health: f32,
+    pub gamemode: GameMode,
 }
 
 /// Represents a banned player entry in the ban list.
@@ -686,6 +700,25 @@ impl Server {
     #[must_use]
     pub fn get_all_players(&self) -> Vec<Player> {
         self.0.get_all_players()
+    }
+
+    /// Where every online player is, in one call. For work that looks at everyone many times a
+    /// second: one call per player and per field would hold the plugin much longer.
+    #[api(since = "0.2.1")]
+    #[must_use]
+    pub fn get_player_snapshots(&self) -> Vec<PlayerSnapshot> {
+        self.0
+            .get_all_players()
+            .iter()
+            .map(|player| PlayerSnapshot {
+                uuid: player.gameprofile.id.into(),
+                world: player.world().get_world_name().to_string(),
+                dimension: player.world().dimension.minecraft_name.to_string(),
+                position: player.position().into(),
+                health: player.living_entity.health.load(),
+                gamemode: player.gamemode.load(),
+            })
+            .collect()
     }
 
     /// Searches for a player by their exact name.
