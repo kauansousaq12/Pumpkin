@@ -2044,3 +2044,24 @@ async fn usage_counts_work_outside_a_guest_call_and_per_store() {
     executor.discard();
     other.discard();
 }
+
+/// Cost of one guest call through the store with no guest work, the worst case for whatever the
+/// driver adds per poll. For A/B runs of two builds:
+/// `cargo test --release -p pumpkin-plugin-runtime --lib guest_call_cost -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "speed measurement, run on an idle machine"]
+async fn guest_call_cost() {
+    const CALLS: u32 = 200_000;
+    let executor = usage_store().await;
+    let start = std::time::Instant::now();
+    for _ in 0..CALLS {
+        executor
+            .call_guest(|_| Box::pin(async { Ok(()) }))
+            .await
+            .expect("empty call");
+    }
+    let per_call = start.elapsed().as_nanos() / u128::from(CALLS);
+    std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("ns/call {per_call}\n"))
+        .expect("stdout");
+    executor.discard();
+}
