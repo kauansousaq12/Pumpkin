@@ -1,3 +1,6 @@
+// The ignored cost tests print what they measure.
+#![allow(clippy::print_stdout)]
+
 use std::sync::{Arc, MutexGuard, PoisonError};
 
 use pumpkin_data::{
@@ -155,10 +158,12 @@ async fn an_old_bundle_keeps_the_book_a_slot_refuses() -> Result<(), Box<dyn std
 
     // The helmet slot of the player's own screen takes no book either.
     let player_menu = player.player_screen_handler.clone();
-    let mut own = player_menu.lock().unwrap_or_else(PoisonError::into_inner);
-    *cursor(&*own) = holding(heavy());
-    own.on_slot_click(5, 1, SlotActionType::Pickup, player.as_ref());
-    assert_eq!(count(&cursor(&*own)), 1, "kept when the armor slot refuses");
+    {
+        let mut own = player_menu.lock().unwrap_or_else(PoisonError::into_inner);
+        *cursor(&*own) = holding(heavy());
+        own.on_slot_click(5, 1, SlotActionType::Pickup, player.as_ref());
+        assert_eq!(count(&cursor(&*own)), 1, "kept when the armor slot refuses");
+    };
 
     server.shutdown().await;
     Ok(())
@@ -461,7 +466,6 @@ async fn book_cargo_hopper_cost() -> Result<(), Box<dyn std::error::Error>> {
 async fn a_refused_book_does_not_clog_the_hopper() -> Result<(), Box<dyn std::error::Error>> {
     let folder = tempfile::tempdir()?;
     let server = test_support::server(&folder).await?;
-    book_cargo::LIMIT.store(100 * 1024, Ordering::Relaxed);
     let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
     let chunk = pumpkin_world::chunk::ChunkData::empty_sync(0, 0);
     world
