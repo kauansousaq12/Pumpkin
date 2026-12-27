@@ -1473,7 +1473,7 @@ mod tests {
             Block::OAK_LEAVES,
         ]
         .map(|block| block.default_state.id);
-        let mut seed = 0x5eed_u64;
+        let mut seed = 0x5eedu64;
         let mut random = move |below: usize| {
             seed = seed
                 .wrapping_mul(6_364_136_223_846_793_005)
@@ -1483,7 +1483,7 @@ mod tests {
         let min_y = chunk.section.min_y;
         for round in 0..200 {
             // A small box, so that writes land on each other.
-            let mut update = |random: &mut dyn FnMut(usize) -> usize| {
+            let update = |random: &mut dyn FnMut(usize) -> usize| {
                 let (x, y, z) = (random(6), random(48), random(6));
                 (x, min_y + y as i32, z, states[random(states.len())])
             };

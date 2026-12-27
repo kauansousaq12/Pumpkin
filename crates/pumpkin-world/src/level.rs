@@ -2311,7 +2311,7 @@ mod tests {
         level.shutdown().await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     #[ignore = "benchmark, run with --release --ignored --nocapture"]
     #[expect(clippy::print_stderr, reason = "the benchmark reports its timings")]
     async fn random_tick_bench() {
