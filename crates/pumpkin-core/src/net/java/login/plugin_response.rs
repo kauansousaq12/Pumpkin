@@ -1,6 +1,5 @@
-use super::*;
 #[allow(clippy::wildcard_imports)]
-use std::sync::atomic::Ordering;
+use super::*;
 
 impl PendingConnection {
     pub async fn handle_plugin_response(
@@ -95,16 +94,7 @@ impl PendingConnection {
         let deadline = tokio::time::Instant::now() + Self::SESSION_EVICTION_TIMEOUT;
         while server.get_player_by_uuid(profile.id).is_some() {
             if tokio::time::Instant::now() >= deadline {
-                // A session that already left but is still listed in a world would keep its
-                // owner out until a restart.
-                if !old_player.leaving.load(Ordering::SeqCst) {
-                    return false;
-                }
-                let _moving = old_player.world_change.lock().await;
-                for world in server.worlds.load().iter() {
-                    world.remove_player(&old_player, false).await;
-                }
-                return server.get_player_by_uuid(profile.id).is_none();
+                return false;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -116,20 +106,43 @@ impl PendingConnection {
 mod tests {
     use super::*;
     use crate::entity::ai::test_support;
+    use crate::plugin::api::events::player::player_leave::PlayerLeaveEvent;
+    use crate::plugin::{BoxFuture, EventPriority, EventRwHandler};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Leaves(AtomicUsize);
+
+    impl EventRwHandler<PlayerLeaveEvent> for Leaves {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            _event: &'a mut PlayerLeaveEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_listed_session_that_already_left_does_not_keep_its_owner_out()
+    async fn a_session_still_listed_at_the_deadline_refuses_the_new_login()
     -> Result<(), Box<dyn std::error::Error>> {
         let folder = tempfile::tempdir()?;
         let server = test_support::server(&folder).await?;
         let world = server.worlds.load()[0].clone();
-        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Ghost")?;
+        let leaves = Arc::new(Leaves::default());
+        server
+            .plugin_manager
+            .register_blocking::<PlayerLeaveEvent, _>(leaves.clone(), EventPriority::Normal, None);
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Stuck")?;
         player.leaving.store(true, Ordering::SeqCst);
-        assert!(server.get_player_by_uuid(player.gameprofile.id).is_some());
 
-        assert!(PendingConnection::evict_previous_session(&server, &player.gameprofile).await);
+        assert!(!PendingConnection::evict_previous_session(&server, &player.gameprofile).await);
 
-        assert!(server.get_player_by_uuid(player.gameprofile.id).is_none());
+        let listed = server.get_player_by_uuid(player.gameprofile.id);
+        assert!(listed.is_some_and(|listed| Arc::ptr_eq(&listed, &player)));
+        assert_eq!(leaves.0.load(Ordering::SeqCst), 0);
         Ok(())
     }
 }
