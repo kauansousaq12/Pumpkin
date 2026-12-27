@@ -2952,4 +2952,63 @@ mod tests {
         server.shutdown().await;
         Ok(())
     }
+
+    /// `cargo test -p pumpkin-core --release tracking_event_cost -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "measurement"]
+    async fn tracking_event_cost() -> Result<(), Box<dyn std::error::Error>> {
+        const PAIRS: i32 = 200 * 199;
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (seen, _seen_peer) = java_sound_recipient(&server, &world, "TrackedOne")?;
+        let (viewer, _viewer_peer) = java_sound_recipient(&server, &world, "TrackingOne")?;
+        let target: Arc<dyn EntityBase> = seen.clone();
+        world.entity_tracker.add_entity(&target, &world);
+        let tracked = world
+            .entity_tracker
+            .get_tracked_entity(target.get_entity().entity_id)
+            .ok_or("no tracker")?;
+        for listening in [false, true] {
+            if listening {
+                server
+                    .plugin_manager
+                    .register_blocking::<PlayerTrackingEvent, _>(
+                        Arc::new(TrackingListener),
+                        EventPriority::Normal,
+                        None,
+                    );
+            }
+            // All 200 joining in the same tick, then a steady tick with a hundred changes.
+            for pairs in [PAIRS, 100] {
+                let mut times = Vec::new();
+                for _ in 0..21 {
+                    let start = std::time::Instant::now();
+                    for _ in 0..pairs {
+                        tracked.queue_tracking_change(&viewer, true);
+                    }
+                    let changes = std::mem::take(
+                        &mut *server
+                            .tracking_changes
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner),
+                    );
+                    if !changes.is_empty() {
+                        server
+                            .plugin_manager
+                            .fire(&server, PlayerTrackingEvent::new(changes))
+                            .await;
+                    }
+                    times.push(start.elapsed());
+                }
+                times.sort();
+                println!(
+                    "listening={listening} pairs={pairs}: median {:?}, worst {:?}",
+                    times[10], times[20]
+                );
+            }
+        }
+        server.shutdown().await;
+        Ok(())
+    }
 }

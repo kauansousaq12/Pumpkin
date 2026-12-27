@@ -8085,6 +8085,11 @@ interface event {
     /// Each entry is `(viewer entity id, target entity id, started)`. It is queued after the spawn packet
     /// of the target was queued for the viewer, and the same pair may start again without stopping
     /// (the client had it respawned).
+    ///
+    /// The tick waits for every handler, blocking or not, which keeps the changes in order between ticks.
+    /// A handler must only store the list and return: no IPC, no service call, no waiting and no packet
+    /// sending inside it. Send later, from the plugin's own turn, and never hold the plugin instance for
+    /// long, or this event makes the whole server wait for it.
     record player-tracking-event {
         changes: list<tuple<s32, s32, bool>>
     }
