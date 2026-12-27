@@ -8080,6 +8080,15 @@ interface event {
         nonce: u64
     }
 
+    /// Players that started or stopped seeing other players since the last tick, in the order it happened.
+    ///
+    /// Each entry is `(viewer entity id, target entity id, started)`. It is queued after the spawn packet
+    /// of the target was queued for the viewer, and the same pair may start again without stopping
+    /// (the client had it respawned).
+    record player-tracking-event {
+        changes: list<tuple<s32, s32, bool>>
+    }
+
     enum event-type {
         player-join,
         player-leave,
@@ -8368,6 +8377,7 @@ interface event {
         lightning-strike,
         save-point-finished,
         save-point-started,
+        player-tracking,
     }
 
     resource event {
@@ -9234,6 +9244,9 @@ interface event {
 
         get-save-point-started: func() -> result<save-point-started-event>;
         set-save-point-started: func(data: save-point-started-event) -> result;
+
+        get-player-tracking: func() -> result<player-tracking-event>;
+        set-player-tracking: func(data: player-tracking-event) -> result;
     }
 }
 

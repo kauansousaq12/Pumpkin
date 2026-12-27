@@ -1,3 +1,4 @@
+use crate::plugin::server::player_tracking::PlayerTrackingEvent;
 use std::cell::OnceCell;
 use std::sync::atomic::{
     AtomicBool, AtomicU32,
@@ -873,7 +874,29 @@ impl TrackedEntity {
     pub fn add_pairing(&self, player: &Arc<Player>) {
         if let Some(viewer) = self.insert_viewer(player) {
             self.send_pairing(&viewer);
+            // Holding the viewer keeps a removal from being queued before its pairing.
+            if let Some(_current) = self.lock_current_viewer(&viewer) {
+                self.queue_tracking_change(player, true);
+            }
         }
+    }
+
+    /// Queues the pair for [`PlayerTrackingEvent`]. Player pairs only, and only with a listener.
+    fn queue_tracking_change(&self, viewer: &Player, started: bool) {
+        if self.entity.get_player().is_none() {
+            return;
+        }
+        let Some(server) = self.entity.get_entity().world.load().server.upgrade() else {
+            return;
+        };
+        if !server.plugin_manager.has_handlers::<PlayerTrackingEvent>() {
+            return;
+        }
+        server
+            .tracking_changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((viewer.get_entity().entity_id, self.entity_id, started));
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1637,6 +1660,9 @@ impl TrackedEntity {
             std::mem::take(&mut *viewers)
         };
         let java_data = OnceCell::new();
+        for viewer in viewers.values() {
+            self.queue_tracking_change(&viewer.player, false);
+        }
         viewers.retain(|_, viewer| self.begin_removal(&viewer.player, &java_data));
         drop(transition);
         for viewer in viewers.values() {
@@ -1673,6 +1699,7 @@ impl TrackedEntity {
             if forget {
                 viewer.forgotten.store(true, Ordering::Release);
             }
+            self.queue_tracking_change(player, false);
             true
         } else {
             false
@@ -2826,6 +2853,103 @@ mod tests {
                 equipment, keep_alive, spawn, equipment, status, removal
             ]
         );
+        Ok(())
+    }
+
+    struct TrackingListener;
+
+    impl EventRwHandler<PlayerTrackingEvent> for TrackingListener {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            _: &'a mut PlayerTrackingEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn player_pairs_are_queued_for_the_tracking_event()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (seen, _seen_peer) = java_sound_recipient(&server, &world, "TrackedOne")?;
+        let (viewer, _viewer_peer) = java_sound_recipient(&server, &world, "TrackingOne")?;
+        let target: Arc<dyn EntityBase> = seen.clone();
+        world.entity_tracker.add_entity(&target, &world);
+        let id = target.get_entity().entity_id;
+        let who = viewer.get_entity().entity_id;
+        let tracked = || {
+            world
+                .entity_tracker
+                .get_tracked_entity(id)
+                .ok_or("no tracker")
+        };
+        let taken = || {
+            std::mem::take(
+                &mut *server
+                    .tracking_changes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            )
+        };
+        let (on, off) = ((who, id, true), (who, id, false));
+
+        // Nobody listening, nothing kept.
+        tracked()?.add_pairing(&viewer);
+        tracked()?.remove_player(&viewer);
+        assert_eq!(taken(), vec![]);
+        server
+            .plugin_manager
+            .register_blocking::<PlayerTrackingEvent, _>(
+                Arc::new(TrackingListener),
+                EventPriority::Normal,
+                None,
+            );
+
+        tracked()?.add_pairing(&viewer);
+        tracked()?.add_pairing(&viewer);
+        assert_eq!(taken(), vec![on]);
+        tracked()?.remove_player(&viewer);
+        tracked()?.remove_player(&viewer);
+        assert_eq!(taken(), vec![off]);
+
+        // Viewer respawning or changing world on the client side.
+        tracked()?.add_pairing(&viewer);
+        tracked()?.forget_player(&viewer);
+        assert_eq!(taken(), vec![on, off]);
+
+        // Spectators are hidden from everyone who is not one.
+        tracked()?.add_pairing(&viewer);
+        taken();
+        tracked()?.update_player(&viewer, &world);
+        assert_eq!(taken(), vec![]);
+        seen.gamemode.store(GameMode::Spectator);
+        tracked()?.update_player(&viewer, &world);
+        assert_eq!(taken(), vec![off]);
+        seen.gamemode.store(GameMode::Survival);
+
+        // Death and respawn replace the tracker.
+        tracked()?.add_pairing(&viewer);
+        taken();
+        world.entity_tracker.respawn_entity(&target, &world);
+        assert_eq!(taken().first(), Some(&off));
+
+        // Leaving the server or the world, from either side of the pair.
+        tracked()?.add_pairing(&viewer);
+        taken();
+        world.entity_tracker.remove_entity(viewer.as_ref(), &world);
+        assert_eq!(taken(), vec![off]);
+        tracked()?.add_pairing(&viewer);
+        taken();
+        world.entity_tracker.remove_entity(target.as_ref(), &world);
+        assert_eq!(taken(), vec![off]);
+        world.entity_tracker.add_entity(&target, &world);
+        tracked()?.add_pairing(&viewer);
+        assert_eq!(taken().last(), Some(&on));
+
+        server.shutdown().await;
         Ok(())
     }
 }

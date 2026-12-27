@@ -214,6 +214,8 @@ pub struct Server {
     pub compute_pool: std::sync::LazyLock<Arc<rayon::ThreadPool>>,
     pub management_hub: Arc<crate::net::management::hub::ManagementHub>,
     pub save_points: save_point::SavePoints,
+    /// Player pairs that changed since the last [`PlayerTrackingEvent`].
+    pub tracking_changes: std::sync::Mutex<Vec<(i32, i32, bool)>>,
     /// Cancelled when this server should stop. A child of [`crate::STOP_INTERRUPT`], so a
     /// process-wide stop reaches it, while an integrated server can stop without ending the
     /// process.
@@ -476,6 +478,7 @@ impl Server {
             level_info,
             management_hub,
             save_points,
+            tracking_changes: std::sync::Mutex::default(),
             available_update: std::sync::OnceLock::new(),
         };
         let server = Arc::new(server);

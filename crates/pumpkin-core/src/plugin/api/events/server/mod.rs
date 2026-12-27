@@ -1,6 +1,7 @@
 pub mod list_ping;
 pub mod map_initialize;
 pub mod packet;
+pub mod player_tracking;
 pub mod plugin_disable;
 pub mod plugin_enable;
 pub mod save_point_finished;
@@ -17,6 +18,7 @@ pub mod tab_complete;
 pub use list_ping::*;
 pub use map_initialize::*;
 pub use packet::*;
+pub use player_tracking::*;
 pub use plugin_disable::*;
 pub use plugin_enable::*;
 pub use save_point_finished::*;

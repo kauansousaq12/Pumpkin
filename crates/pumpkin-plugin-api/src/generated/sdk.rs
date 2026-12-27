@@ -503,7 +503,7 @@ macro_rules! sdk_exports {
         PlayerResourcePackStatusEvent, PlayerSpawnLocationEvent,
         PlayerUnregisterChannelEvent, RaidFinishEvent, RaidSpawnWaveEvent, RaidStopEvent,
         RaidTriggerEvent, LightningStrikeEvent, SavePointFinishedEvent,
-        SavePointStartedEvent, EventType, Event };
+        SavePointStartedEvent, PlayerTrackingEvent, EventType, Event };
     };
     (event) => {
         sdk_exports!(types event);
