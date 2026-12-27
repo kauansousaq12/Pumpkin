@@ -7355,6 +7355,8 @@ interface event {
         entity-id: s32,
         /// List of affected entity IDs.
         affected-entities: list<s32>,
+        /// Who threw the potion. `None` for a dispenser, a creeper's cloud and the like.
+        shooter-uuid: option<uuid>,
         cancelled: bool
     }
 
@@ -7505,6 +7507,8 @@ interface event {
         location: block-pos,
         /// Potion item name.
         potion-item: string,
+        /// Who threw the potion. `None` for a dispenser, a creeper's cloud and the like.
+        shooter-uuid: option<uuid>,
         cancelled: bool
     }
 
@@ -7540,6 +7544,8 @@ interface event {
         potion-item: string,
         /// Affected entity IDs.
         affected-entities: list<s32>,
+        /// Who threw the potion. `None` for a dispenser, a creeper's cloud and the like.
+        shooter-uuid: option<uuid>,
         cancelled: bool
     }
 
