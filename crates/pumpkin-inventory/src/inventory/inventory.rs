@@ -15,6 +15,13 @@ pub trait Inventory: Send + Sync + Clearable {
 
     fn get_stack(&self, slot: usize) -> ItemStack;
 
+    /// Looks at one slot without copying its stack. An empty stack for a slot outside.
+    ///
+    /// `look` must not touch this inventory: overrides hold its lock while it runs.
+    fn with_stack(&self, slot: usize, look: &mut dyn FnMut(&ItemStack)) {
+        look(&self.get_stack(slot));
+    }
+
     fn remove_stack(&self, slot: usize) -> ItemStack;
 
     fn remove_stack_specific(&self, slot: usize, amount: u8) -> ItemStack;

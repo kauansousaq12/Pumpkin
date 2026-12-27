@@ -48,6 +48,14 @@ impl Inventory for DoubleInventory {
         self.first.is_empty() && self.second.is_empty()
     }
 
+    fn with_stack(&self, slot: usize, look: &mut dyn FnMut(&ItemStack)) {
+        if slot >= self.first.size() {
+            self.second.with_stack(slot - self.first.size(), look);
+        } else {
+            self.first.with_stack(slot, look);
+        }
+    }
+
     fn get_stack(&self, slot: usize) -> ItemStack {
         if slot >= self.first.size() {
             self.second.get_stack(slot - self.first.size())

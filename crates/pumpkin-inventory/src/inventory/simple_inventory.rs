@@ -41,6 +41,14 @@ impl Inventory for SimpleInventory {
         stacks.iter().all(ItemStack::is_empty)
     }
 
+    fn with_stack(&self, slot: usize, look: &mut dyn FnMut(&ItemStack)) {
+        let items = self
+            .stacks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        look(items.get(slot).unwrap_or(ItemStack::EMPTY));
+    }
+
     fn get_stack(&self, slot: usize) -> ItemStack {
         let stacks = self
             .stacks

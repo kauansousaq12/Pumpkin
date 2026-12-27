@@ -233,6 +233,14 @@ macro_rules! impl_inventory_for_chest {
                 items.iter().all(|s| s.is_empty())
             }
 
+            fn with_stack(&self, slot: usize, look: &mut dyn FnMut(&ItemStack)) {
+                let items = self
+                    .items
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                look(items.get(slot).unwrap_or(ItemStack::EMPTY));
+            }
+
             fn get_stack(&self, slot: usize) -> ItemStack {
                 let items = self
                     .items

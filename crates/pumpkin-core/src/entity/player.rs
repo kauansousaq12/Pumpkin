@@ -2325,11 +2325,16 @@ impl Player {
     }
 
     pub fn sync_hand_slot(&self, slot_index: usize, stack: ItemStack) {
+        self.notify_hand_slot(slot_index, stack);
+        self.sync_inventory_to_client();
+    }
+
+    /// Tells the client and the players around about one slot, without comparing the whole screen.
+    pub fn notify_hand_slot(&self, slot_index: usize, stack: ItemStack) {
         self.try_send_slot_set_packet(&CSetPlayerInventory::new(
             (slot_index as i32).into(),
             &ItemStackSerializer::from(stack.clone()),
         ));
-        self.sync_inventory_to_client();
 
         if slot_index == self.inventory.get_selected_slot() as usize {
             self.living_entity

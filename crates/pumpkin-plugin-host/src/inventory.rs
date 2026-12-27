@@ -193,31 +193,25 @@ impl Inventory {
     #[must_use]
     pub fn remove_item(&self, slot: u32) -> Option<ItemStack> {
         let slot = slot as usize;
-        let old_stack = match &self.0 {
-            InventoryProvider::Generic(inv) => return remove_stack(inv.as_ref(), slot),
+        // Moves the stack out: copying a full box only to drop the original costs its size twice.
+        match &self.0 {
+            InventoryProvider::Generic(inv) => remove_stack(inv.as_ref(), slot),
             InventoryProvider::PlayerMain(player) => {
-                if slot < 36 {
-                    let s = player.inventory().get_stack(slot);
-                    player.inventory().set_stack(slot, Stack::EMPTY.clone());
-                    player.sync_hand_slot(slot, Stack::EMPTY.clone());
-                    s
-                } else {
+                if slot >= 36 {
                     return None;
                 }
+                let old = remove_stack(player.inventory().as_ref(), slot);
+                // Only this slot: the next tick compares the rest of the screen once.
+                player.notify_hand_slot(slot, Stack::EMPTY.clone());
+                old
             }
             InventoryProvider::PlayerEnderChest(player) => {
-                if slot < 27 {
-                    let s = player.ender_chest_inventory().get_stack(slot);
-                    player
-                        .ender_chest_inventory()
-                        .set_stack(slot, Stack::EMPTY.clone());
-                    s
-                } else {
+                if slot >= 27 {
                     return None;
                 }
+                remove_stack(player.ender_chest_inventory().as_ref(), slot)
             }
-        };
-        snapshot(old_stack)
+        }
     }
 
     /// Clears all items from this inventory.

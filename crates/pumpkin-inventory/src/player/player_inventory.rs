@@ -575,6 +575,24 @@ impl Inventory for PlayerInventory {
         true
     }
 
+    fn with_stack(&self, slot: usize, look: &mut dyn FnMut(&ItemStack)) {
+        if slot < Self::MAIN_SIZE {
+            let items = self
+                .main_inventory
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            look(&items[slot]);
+        } else if let Some(slot) = self.equipment_slots.get(&slot) {
+            let equipment = self
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            look(equipment.equipment.get(slot).unwrap_or(ItemStack::EMPTY));
+        } else {
+            look(ItemStack::EMPTY);
+        }
+    }
+
     fn get_stack(&self, slot: usize) -> ItemStack {
         if slot < Self::MAIN_SIZE {
             let inv = self

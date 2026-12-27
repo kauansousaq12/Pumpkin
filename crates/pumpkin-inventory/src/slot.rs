@@ -85,6 +85,11 @@ pub trait Slot: Send + Sync {
         self.get_stack()
     }
 
+    /// Looks at the stack without copying it, where the slot can. See [`Inventory::with_stack`].
+    fn with_stack(&self, look: &mut dyn FnMut(&ItemStack)) {
+        look(&self.get_cloned_stack());
+    }
+
     /// Checks if this slot has a non-empty stack.
     fn has_stack(&self) -> bool {
         !self.get_stack().is_empty()
@@ -262,6 +267,10 @@ impl NormalSlot {
 }
 
 impl Slot for NormalSlot {
+    fn with_stack(&self, look: &mut dyn FnMut(&ItemStack)) {
+        self.inventory.with_stack(self.index, look);
+    }
+
     fn get_inventory(&self) -> Arc<dyn Inventory> {
         self.inventory.clone()
     }
@@ -290,6 +299,10 @@ impl FilteredSlot {
 }
 
 impl Slot for FilteredSlot {
+    fn with_stack(&self, look: &mut dyn FnMut(&ItemStack)) {
+        self.0.with_stack(look);
+    }
+
     fn get_inventory(&self) -> Arc<dyn Inventory> {
         self.0.get_inventory()
     }
@@ -348,6 +361,10 @@ impl ArmorSlot {
 }
 
 impl Slot for ArmorSlot {
+    fn with_stack(&self, look: &mut dyn FnMut(&ItemStack)) {
+        self.inventory.with_stack(self.index, look);
+    }
+
     fn get_inventory(&self) -> Arc<dyn Inventory> {
         self.inventory.clone()
     }
