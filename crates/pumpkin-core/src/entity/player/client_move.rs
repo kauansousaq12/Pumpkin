@@ -5,6 +5,7 @@ use std::time::Instant;
 use crate::block::entities::piston::PistonBlockEntity;
 use pumpkin_config::MovementCheck;
 use pumpkin_data::BlockDirection;
+use pumpkin_data::attributes::Attributes;
 use pumpkin_data::translation;
 use pumpkin_protocol::bedrock::client::CMovePlayer;
 use pumpkin_protocol::java::client::play::{
@@ -13,7 +14,7 @@ use pumpkin_protocol::java::client::play::{
 };
 use pumpkin_protocol::java::server::play::SPlayerInput;
 use pumpkin_util::GameMode;
-use pumpkin_util::math::{vector3::Vector3, wrap_degrees};
+use pumpkin_util::math::{position::BlockPos, vector3::Vector3, wrap_degrees};
 use pumpkin_util::text::TextComponent;
 use tracing::info;
 
@@ -293,6 +294,7 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .window
             .leave_at(pos);
+        self.watch_speed(server, last_pos, pos);
 
         let delta = Vector3::new(pos.x - last_pos.x, pos.y - last_pos.y, pos.z - last_pos.z);
         let distance = last_pos.squared_distance_to_vec(&pos).sqrt();
@@ -414,7 +416,7 @@ impl Player {
                 .move_check
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.window.follow(from);
+            state.before_move(from);
             state.window.too_fast(to, velocity, gliding)
         };
         if too_fast {
@@ -467,6 +469,58 @@ impl Player {
         self.apply_and_broadcast_look(requested);
         self.reject_client_move();
         ClientMoveOutcome::Rejected
+    }
+
+    /// The third account: the average horizontal speed over a window, only reported.
+    fn watch_speed(&self, server: &Server, from: Vector3<f64>, to: Vector3<f64>) {
+        if server.basic_config.movement_check == MovementCheck::Off {
+            return;
+        }
+        let entity = self.get_entity();
+        let may_fly = self
+            .abilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allow_flying;
+        let now = Instant::now();
+        if may_fly
+            || self.is_spectator()
+            || entity.is_fall_flying()
+            || self.living_entity.is_auto_spin_attack()
+        {
+            self.excuse_speed();
+            return;
+        }
+        let distance = (to.x - from.x).hypot(to.z - from.z);
+        let world = self.world();
+        // Jumping on ice, the block under the feet is often one further down.
+        let on_ice = [0.5, 1.5].into_iter().any(|below| {
+            let block = BlockPos::floored_v(to.add_raw(0.0, -below, 0.0));
+            world.get_block(&block).slipperiness > 0.6
+        });
+        let attribute = self
+            .living_entity
+            .get_attribute_value(&Attributes::MOVEMENT_SPEED);
+        let over = {
+            let mut state = self
+                .move_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.is_excused(now) {
+                return;
+            }
+            state
+                .speed
+                .add(now, distance, move_check::speed_limit(attribute, on_ice))
+        };
+        if let Some((speed, limit)) = over {
+            self.report_bad_move(
+                server,
+                &format!("{speed:.1} of {limit:.1} blocks/s"),
+                from,
+                to,
+            );
+        }
     }
 
     fn report_bad_move(&self, server: &Server, rule: &str, from: Vector3<f64>, to: Vector3<f64>) {
@@ -522,6 +576,7 @@ impl Player {
         let last_pos = entity.pos.load();
         let pos = last_pos + movement;
         entity.set_pos(pos);
+        self.excuse_speed();
         self.broadcast_client_move(
             last_pos,
             pos,

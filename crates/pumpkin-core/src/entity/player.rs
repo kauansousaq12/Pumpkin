@@ -2,8 +2,8 @@ use crate::world::portal::TeleportTransition;
 pub mod advancement;
 mod carried_items;
 pub mod client_move;
-pub mod move_check;
 pub mod client_push;
+pub mod move_check;
 mod shoulders;
 pub mod simulated_player;
 pub mod statistics;
@@ -3401,6 +3401,7 @@ impl Player {
 
     /// Server motion to the own client. For Bedrock -> tagged with the last processed input tick.
     pub fn send_own_velocity(&self, velocity: Vector3<f64>) {
+        self.excuse_speed();
         if let Some(client) = self.client.bedrock() {
             client.own_motion_age.store(self.world().get_world_age());
             client
@@ -3431,6 +3432,14 @@ impl Player {
     }
 
     /// Vanilla `LivingEntity.knockback`, sent to the player like a hit with `PlayerVelocityEvent`
+    /// The server pushed this player: the speed average skips what follows.
+    pub(crate) fn excuse_speed(&self) {
+        self.move_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .excuse(std::time::Instant::now());
+    }
+
     pub fn apply_knockback(&self, strength: f64, x: f64, z: f64) {
         let entity = &self.living_entity.entity;
         entity.apply_knockback(strength, x, z, None);
@@ -3643,8 +3652,7 @@ impl Player {
         self.move_check
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .window
-            .restart(self.living_entity.entity.pos.load());
+            .tick(self.living_entity.entity.pos.load());
         self.living_entity.report_equipment_changes(self);
 
         // Vanilla ServerGamePacketListenerImpl#tick: floating player and vehicle kicks.

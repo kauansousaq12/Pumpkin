@@ -2944,8 +2944,7 @@ impl Entity {
             caller,
         );
         // A horizontal push keeps the ground and support reported by the controlling client.
-        let update_ground =
-            record && (movement.y != 0.0 || !caller.is_client_authoritative());
+        let update_ground = record && (movement.y != 0.0 || !caller.is_client_authoritative());
         let movement_step = if record {
             self.collide_bounding_box(movement, caller, &entity_colliders, update_ground)
         } else {

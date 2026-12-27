@@ -15,12 +15,42 @@ const COLLIDED_SQ: f64 = 0.0625;
 #[derive(Default)]
 pub struct MoveState {
     pub window: MoveWindow,
+    pub speed: SpeedWindow,
+    /// Until when the speed average is skipped: a push, a flight or a jump of position.
+    excused: Option<Instant>,
     /// Refused or reported moves since joining.
     pub count: u32,
     pub last_report: Option<Instant>,
 }
 
 impl MoveState {
+    /// Before a client move from `current`.
+    pub fn before_move(&mut self, current: Vector3<f64>) {
+        if current != self.window.last {
+            self.speed.clear();
+        }
+        self.window.follow(current);
+    }
+
+    /// The server's tick starts with the player at `position`.
+    pub fn tick(&mut self, position: Vector3<f64>) {
+        if position != self.window.last {
+            self.speed.clear();
+        }
+        self.window.restart(position);
+    }
+
+    /// Momentum the client may keep for a while: no speed average for 3 s.
+    pub fn excuse(&mut self, now: Instant) {
+        self.excused = Some(now + Duration::from_secs(3));
+        self.speed.clear();
+    }
+
+    #[must_use]
+    pub fn is_excused(&self, now: Instant) -> bool {
+        self.excused.is_some_and(|until| now < until)
+    }
+
     /// Counts a bad move; true when it is time to write a line, at most one per 10 s.
     pub fn report(&mut self, now: Instant) -> bool {
         self.count += 1;
@@ -44,20 +74,39 @@ pub struct SpeedWindow {
 
 impl SpeedWindow {
     pub const fn clear(&mut self) {
-        todo!()
+        self.start = None;
     }
 
     /// Counts a move of `distance` blocks under `limit`. At the end of a window, the
     /// average speed and the limit, when the speed is over it.
     pub fn add(&mut self, now: Instant, distance: f64, limit: f64) -> Option<(f64, f64)> {
-        todo!()
+        let Some(start) = self.start else {
+            // The first move only opens the window: its distance took unknown time.
+            self.start = Some(now);
+            self.distance = 0.0;
+            self.limit = limit;
+            return None;
+        };
+        self.distance += distance;
+        self.limit = self.limit.max(limit);
+        let seconds = now.duration_since(start).as_secs_f64();
+        if seconds < 1.5 {
+            return None;
+        }
+        let (speed, limit) = (self.distance / seconds, self.limit);
+        self.start = Some(now);
+        self.distance = 0.0;
+        self.limit = 0.0;
+        (speed > limit).then_some((speed, limit))
     }
 }
 
 /// The most blocks per second the movement speed attribute explains, with slack.
 #[must_use]
 pub fn speed_limit(attribute: f64, on_ice: bool) -> f64 {
-    todo!()
+    // Walking at attribute 0.1 is 4.317 blocks per second; jumping adds up to 30%.
+    let ice = if on_ice { 3.0 } else { 1.0 };
+    attribute * 43.17 * 1.3 * 1.25 * ice
 }
 
 /// Start of the current tick and how many moves arrived in it.
@@ -90,7 +139,12 @@ impl MoveWindow {
     }
 
     /// Counts one move and tells whether `target` is further than the moves so far allow.
-    pub fn too_fast(&mut self, target: Vector3<f64>, velocity: Vector3<f64>, gliding: bool) -> bool {
+    pub fn too_fast(
+        &mut self,
+        target: Vector3<f64>,
+        velocity: Vector3<f64>,
+        gliding: bool,
+    ) -> bool {
         self.packets = self.packets.saturating_add(1);
         // A burst does not multiply the allowance.
         let packets = if self.packets > 5 { 1 } else { self.packets };
@@ -213,10 +267,7 @@ mod tests {
         let mut window = SpeedWindow::default();
         window.add(start, 0.0, 9.0);
         window.add(start + Duration::from_millis(100), 1.0, 30.0);
-        assert_eq!(
-            window.add(start + Duration::from_secs(2), 30.0, 9.0),
-            None
-        );
+        assert_eq!(window.add(start + Duration::from_secs(2), 30.0, 9.0), None);
     }
 
     #[test]

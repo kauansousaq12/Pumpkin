@@ -103,8 +103,8 @@ mod view_tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use arc_swap::ArcSwap;
     use crate::entity::player::client_move::{ClientMove, ClientMoveOutcome};
+    use arc_swap::ArcSwap;
     use pumpkin_config::{
         AdvancedConfiguration, BasicConfiguration, MovementCheck, TelemetryConfig,
     };
@@ -414,7 +414,10 @@ mod view_tests {
     async fn walking_is_not_corrected() -> TestResult<()> {
         let (server, player) = walled(MovementCheck::Correct)?;
         for x in [2.8, 3.1, 3.4, 3.7] {
-            assert_eq!(step(&server, &player, x, 65.0), (ClientMoveOutcome::Applied, x));
+            assert_eq!(
+                step(&server, &player, x, 65.0),
+                (ClientMoveOutcome::Applied, x)
+            );
         }
         assert!(!player.is_awaiting_teleport());
         Ok(())
