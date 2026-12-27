@@ -263,7 +263,7 @@ impl ItemEntity {
     }
 
     /// Vanilla `ItemEntity.mergeWithNeighbours`.
-    fn merge_with_neighbours(&self) {
+    pub(crate) fn merge_with_neighbours(&self) {
         if !self.is_mergeable() {
             return;
         }

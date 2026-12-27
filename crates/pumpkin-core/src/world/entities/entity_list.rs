@@ -1,10 +1,10 @@
 //! The world's non-player entity list.
 //!
-//! Readers get an immutable snapshot (`load`), as with a plain `ArcSwap<Vec<_>>`. Spawns and
-//! removals no longer copy the whole list each: they are queued, applied to the entity index
-//! at once, and folded into the list by the next reader with a single copy. A chain reaction
-//! that spawns and removes thousands of entities within a tick, between two reads of the
-//! list, therefore copies it once instead of once per entity.
+//! Readers get an immutable snapshot (`load`), as with a plain `ArcSwap<Vec<_>>`. Spawns
+//! no longer copy the whole list each: they are queued, applied to the entity index at
+//! once, and folded into the list by the next reader or removal with a single copy.
+//! Removals publish at once, so that the list never keeps a removed entity alive; what
+//! they no longer do is rebuild the index.
 
 use std::sync::{
     Arc, Mutex,
@@ -116,20 +116,22 @@ impl EntityList {
         self.version.store(version + 1, Ordering::Release);
     }
 
-    /// Takes every entity with `id` out of the list and the index.
+    /// Takes every entity with `id` out of the list and the index. The list is published
+    /// at once: nothing may keep a removed entity alive.
     pub fn remove(&self, id: i32, index: &EntityIndex) {
-        let mut pending = self.lock();
-        let version = self.version.load(Ordering::Acquire);
-        self.queued();
-        index.removed(version, id);
-        pending.push(Change::Remove(id));
-        self.version.store(version + 1, Ordering::Release);
+        self.remove_all([id], index);
     }
 
-    /// Marks the list dirty before the change becomes visible through the index (a new
-    /// version): whoever sees the change in a lookup then reads a list that has it.
-    fn queued(&self) {
-        self.dirty.store(true, Ordering::Release);
+    /// Like [`Self::remove`] for many entities, with a single copy of the list.
+    pub fn remove_all(&self, ids: impl IntoIterator<Item = i32>, index: &EntityIndex) {
+        let mut pending = self.lock();
+        for id in ids {
+            let version = self.version.load(Ordering::Acquire);
+            index.removed(version, id);
+            pending.push(Change::Remove(id));
+            self.version.store(version + 1, Ordering::Release);
+        }
+        self.flush(&mut pending);
     }
 
     /// Folds the queued changes into the published list with one copy.

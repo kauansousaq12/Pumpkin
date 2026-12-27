@@ -428,6 +428,192 @@ mod view_tests {
         Ok(())
     }
 
+    /// Whatever takes an item out of the world gives it to someone exactly once.
+    mod item_once {
+        use super::*;
+        use crate::block::entities::hopper::HopperBlockEntity;
+        use crate::entity::{Entity, item::ItemEntity, r#type::from_type};
+        use pumpkin_data::damage::DamageType;
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_data::item::Item;
+        use pumpkin_data::item_stack::ItemStack;
+        use pumpkin_inventory::{Clearable, Inventory};
+
+        /// An item stack of `count` diamonds on the floor, ready to be picked up.
+        fn dropped(world: &Arc<World>, at: Vector3<f64>, count: u8) -> Arc<ItemEntity> {
+            let item = Arc::new(ItemEntity::new_with_velocity(
+                Entity::new(world.clone(), at, &EntityType::ITEM),
+                ItemStack::new(count, &Item::DIAMOND),
+                Vector3::default(),
+                0,
+            ));
+            world.spawn_entity(item.clone());
+            item
+        }
+
+        fn diamonds(inventory: &dyn Inventory) -> u32 {
+            (0..inventory.size())
+                .map(|slot| inventory.get_stack(slot))
+                .filter(|stack| stack.item.id == Item::DIAMOND.id)
+                .map(|stack| u32::from(stack.item_count))
+                .sum()
+        }
+
+        fn held(player: &Player) -> u32 {
+            diamonds(player.inventory().as_ref())
+        }
+
+        /// The item entities anyone reading `world` finds: by the list, by box and by id.
+        fn items_left(world: &World, gone: &ItemEntity) -> (usize, usize, bool) {
+            let listed = world
+                .entities
+                .load()
+                .iter()
+                .filter(|entity| entity.get_item_entity().is_some())
+                .count();
+            let boxed = world
+                .get_entities_at_box(&gone.get_entity().bounding_box.load().expand(2.0, 2.0, 2.0))
+                .iter()
+                .filter(|entity| entity.get_item_entity().is_some())
+                .count();
+            let by_id = world
+                .get_entity_by_id(gone.get_entity().entity_id)
+                .is_some();
+            (listed, boxed, by_id)
+        }
+
+        fn floor(world: &World) {
+            world
+                .level
+                .loaded_chunks
+                .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        }
+
+        const AT: Vector3<f64> = Vector3::new(8.5, 65.0, 8.5);
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn two_players_picking_one_item_in_a_tick_get_it_once() -> TestResult<()> {
+            let (server, world, first, _peer) = java_player_with_peer()?;
+            let (second, _other) = join_test_player(&server, &world, "Second")?;
+            floor(&world);
+            let runtime = tokio::runtime::Handle::current();
+            for round in 0..100 {
+                let item = dropped(&world, AT, 7);
+                let before = held(&first) + held(&second);
+                std::thread::scope(|scope| {
+                    for player in [&first, &second] {
+                        let (item, runtime) = (&item, runtime.clone());
+                        scope.spawn(move || {
+                            let _runtime = runtime.enter();
+                            item.on_player_collision(player);
+                        });
+                    }
+                });
+                assert_eq!(held(&first) + held(&second), before + 7, "round {round}");
+                assert_eq!(items_left(&world, &item), (0, 0, false), "round {round}");
+                first.inventory().clear();
+                second.inventory().clear();
+            }
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_player_and_a_hopper_share_one_item_once() -> TestResult<()> {
+            let (_server, world, player, _peer) = java_player_with_peer()?;
+            floor(&world);
+            let runtime = tokio::runtime::Handle::current();
+            for round in 0..100 {
+                let item = dropped(&world, AT, 7);
+                let hopper = HopperBlockEntity::new(BlockPos::new(8, 64, 8));
+                std::thread::scope(|scope| {
+                    let (item, player, runtime) = (&item, &player, runtime.clone());
+                    let hopper = &hopper;
+                    scope.spawn(move || {
+                        let _runtime = runtime.enter();
+                        item.on_player_collision(player);
+                    });
+                    HopperBlockEntity::pickup_item_entity(hopper, item);
+                });
+                assert_eq!(held(&player) + diamonds(&hopper), 7, "round {round}");
+                assert_eq!(items_left(&world, &item), (0, 0, false), "round {round}");
+                player.inventory().clear();
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_merged_item_is_picked_up_once() -> TestResult<()> {
+            let (_server, world, player, _peer) = java_player_with_peer()?;
+            floor(&world);
+            let first = dropped(&world, AT, 7);
+            let second = dropped(&world, AT, 5);
+            first.merge_with_neighbours();
+            let (kept, merged) = if first.get_entity().removed.load(Ordering::SeqCst) {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            assert_eq!(items_left(&world, &merged), (1, 1, false));
+            for item in [&merged, &kept, &kept, &merged] {
+                item.on_player_collision(&player);
+            }
+            assert_eq!(held(&player), 12);
+            assert_eq!(items_left(&world, &kept), (0, 0, false));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn an_item_that_changed_dimension_is_picked_up_once() -> TestResult<()> {
+            let (server, overworld, player, _peer) = java_player_in(&Dimension::THE_NETHER)?;
+            let overworld_side = server
+                .get_loaded_world(&Dimension::OVERWORLD)
+                .ok_or("No world")?;
+            let nether = overworld;
+            floor(&nether);
+            floor(&overworld_side);
+            let old = dropped(&overworld_side, AT, 7);
+            EntityBase::teleport(old.as_ref(), AT, None, None, nether.clone());
+            assert_eq!(items_left(&overworld_side, &old), (0, 0, false));
+            let arrived: Vec<_> = nether.entities.load().iter().cloned().collect();
+            assert_eq!(arrived.len(), 1, "the item arrived once");
+            let new = arrived[0].get_item_entity().ok_or("not an item")?;
+            // The handle left behind gives nothing.
+            old.on_player_collision(&player);
+            assert_eq!(held(&player), 0);
+            new.on_player_collision(&player);
+            new.on_player_collision(&player);
+            old.on_player_collision(&player);
+            assert_eq!(held(&player), 7);
+            assert_eq!(items_left(&nether, new), (0, 0, false));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_dead_mob_drops_its_loot_once() -> TestResult<()> {
+            let (_server, world, _player, _peer) = java_player_with_peer()?;
+            floor(&world);
+            let cow = from_type(&EntityType::COW, AT, &world, Uuid::new_v4());
+            world.spawn_entity(cow.clone());
+            let dropped_stacks = || {
+                world
+                    .entities
+                    .load()
+                    .iter()
+                    .filter_map(|entity| entity.get_item_entity())
+                    .map(|item| u32::from(item.get_item_stack().lock().unwrap().item_count))
+                    .sum::<u32>()
+            };
+            cow.damage(cow.as_ref(), 1000.0, DamageType::GENERIC);
+            let once = dropped_stacks();
+            assert!(once > 0, "a cow always drops beef");
+            cow.damage(cow.as_ref(), 1000.0, DamageType::GENERIC);
+            cow.get_entity().remove();
+            cow.damage(cow.as_ref(), 1000.0, DamageType::GENERIC);
+            assert_eq!(dropped_stacks(), once);
+            Ok(())
+        }
+    }
+
     const PORTAL: BlockPos = BlockPos::new(0, 63, 0);
 
     /// The player steps into the End's exit portal on two ticks.

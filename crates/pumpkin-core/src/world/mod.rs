@@ -4947,10 +4947,12 @@ impl World {
             .filter(|entity| chunks_set.contains(&saved_chunk_pos(entity.as_ref())))
             .cloned()
             .collect();
-        for entity in &entities_to_remove {
-            self.entities
-                .remove(entity.get_entity().entity_id, &self.entity_index);
-        }
+        self.entities.remove_all(
+            entities_to_remove
+                .iter()
+                .map(|entity| entity.get_entity().entity_id),
+            &self.entity_index,
+        );
 
         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
             .await;
