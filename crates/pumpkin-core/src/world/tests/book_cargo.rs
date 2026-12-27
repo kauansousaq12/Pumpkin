@@ -1,7 +1,7 @@
 use std::sync::{Arc, MutexGuard, PoisonError};
 
 use pumpkin_data::{
-    book_cargo,
+    Block, book_cargo,
     data_component_impl::{BundleContentsImpl, WritableBookContentImpl, WrittenBookContentImpl},
     dimension::Dimension,
     item::Item,
@@ -15,8 +15,9 @@ use pumpkin_protocol::java::server::play::SlotActionType;
 use pumpkin_util::{math::position::BlockPos, text::TextComponent};
 
 use crate::{
-    block::entities::{hopper::HopperBlockEntity, shulker_box::ShulkerBoxBlockEntity},
+    block::entities::{BlockEntity, hopper::HopperBlockEntity, shulker_box::ShulkerBoxBlockEntity},
     entity::ai::test_support,
+    world::BlockFlags,
 };
 
 fn book(pages: usize, page: &str) -> ItemStack {
@@ -398,4 +399,98 @@ fn book_cargo_cost() {
             start.elapsed()
         );
     }
+}
+
+/// Real hoppers over full boxes, fed from other full boxes above: the worst a base can do.
+/// Prints the average tick; `cargo test --release ... book_cargo -- --include-ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "prints timings"]
+async fn book_cargo_hopper_cost() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    for (hoppers, books) in [(20, 3), (20, 24), (100, 3), (100, 24)] {
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let chunk = pumpkin_world::chunk::ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(pumpkin_util::math::vector2::Vector2::new(0, 0), chunk);
+        let flags = BlockFlags::UPDATE_KNOWN_SHAPE | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK;
+        let ticking: Vec<_> = (0..hoppers)
+            .map(|i| {
+                let at = |y| BlockPos::new(i % 10, y, i / 10);
+                for y in [64, 66] {
+                    let shulker = Arc::new(ShulkerBoxBlockEntity::new(at(y)));
+                    for slot in 0..books {
+                        let page = format!("{}{i}-{y}-{slot}", "a".repeat(2500));
+                        shulker.set_stack(slot, book(if books > 3 { 17 } else { 12 }, &page));
+                    }
+                    world.set_block_state(&at(y), Block::SHULKER_BOX.default_state.id, flags);
+                    world.add_block_entity(shulker);
+                }
+                let hopper = Arc::new(HopperBlockEntity::new(at(65)));
+                for slot in 0..HopperBlockEntity::INVENTORY_SIZE {
+                    let page = format!("{}{i}-{slot}", "z".repeat(2500));
+                    hopper.set_stack(slot, book(12, &page));
+                }
+                world.set_block_state(&at(65), Block::HOPPER.default_state.id, flags);
+                world.add_block_entity(hopper.clone());
+                hopper
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        for _ in 0..80 {
+            for hopper in &ticking {
+                hopper.tick(&world);
+            }
+        }
+        println!(
+            "{hoppers} hoppers, {books} books in the box: {:?} per tick",
+            start.elapsed() / 80
+        );
+        assert!(
+            ticking.iter().all(|h| !h.get_stack(0).is_empty()),
+            "nothing went in"
+        );
+    }
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_book_does_not_clog_the_hopper() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    book_cargo::LIMIT.store(100 * 1024, Ordering::Relaxed);
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    let chunk = pumpkin_world::chunk::ChunkData::empty_sync(0, 0);
+    world
+        .level
+        .loaded_chunks
+        .insert(pumpkin_util::math::vector2::Vector2::new(0, 0), chunk);
+    let flags = BlockFlags::UPDATE_KNOWN_SHAPE | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK;
+    let (above, below) = (BlockPos::new(0, 65, 0), BlockPos::new(0, 64, 0));
+    let shulker = Arc::new(ShulkerBoxBlockEntity::new(below));
+    for slot in 0..3 {
+        shulker.set_stack(slot, heavy());
+    }
+    world.set_block_state(&below, Block::SHULKER_BOX.default_state.id, flags);
+    world.add_block_entity(shulker.clone());
+    let hopper = Arc::new(HopperBlockEntity::new(above));
+    hopper.set_stack(0, heavy());
+    hopper.set_stack(1, ItemStack::new(1, &Item::DIAMOND));
+    hopper.set_stack(2, book(1, "curto"));
+    world.set_block_state(&above, Block::HOPPER.default_state.id, flags);
+    world.add_block_entity(hopper.clone());
+
+    for _ in 0..40 {
+        hopper.tick(&world);
+    }
+
+    assert!(!hopper.get_stack(0).is_empty(), "the heavy book stays");
+    assert!(hopper.get_stack(1).is_empty(), "the diamond goes past it");
+    assert!(hopper.get_stack(2).is_empty(), "and so does the short book");
+    assert_eq!(books(&(shulker as Arc<dyn Inventory>)), 4);
+    server.shutdown().await;
+    Ok(())
 }

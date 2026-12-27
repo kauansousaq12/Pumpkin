@@ -412,14 +412,21 @@ impl HopperBlockEntity {
         // Emptiness before the cooldown check, so a just inserted item isn't ejected this tick.
         let has_items = !self.is_empty();
         if self.cooldown_time.load(Ordering::Relaxed) <= 0 && state.enabled {
+            // Forget what was refused on this thread before this move.
+            let _ = pumpkin_data::book_cargo::take_refused();
             let mut success = has_items && self.eject_items(world, state.facing);
             if !self.inventory_full() {
                 success |= self.suck_in_items(world);
             }
-            if success {
+            // A box refusing for its books waits as after a move, or it would be asked, and
+            // weigh the same books, on every tick.
+            let refused = pumpkin_data::book_cargo::take_refused();
+            if success || refused {
                 // Vanilla `setCooldown(8)`: overrides a cooldown an insert set during this move.
                 self.cooldown_time
                     .store(Self::MOVE_ITEM_SPEED, Ordering::Relaxed);
+            }
+            if success {
                 self.mark_dirty();
             }
         }
@@ -605,9 +612,16 @@ impl HopperBlockEntity {
         if Self::is_full_container(container.as_ref(), opposite_dir) {
             return false;
         }
+        // The shortest book a box had no room for: one as long or longer is not offered again
+        // in this round. Shorter books and other items still are, so nothing clogs behind it.
+        let mut refused = usize::MAX;
         for slot in 0..Self::INVENTORY_SIZE {
             let item = self.get_stack(slot);
-            if item.is_empty() {
+            if item.is_empty()
+                || (refused < usize::MAX
+                    && pumpkin_data::book_cargo::limit_for(&item).is_some()
+                    && pumpkin_data::book_cargo::weight_floor(&item) >= refused)
+            {
                 continue;
             }
             if world.cancelled_by_plugin(|| {
@@ -636,11 +650,17 @@ impl HopperBlockEntity {
                 container.mark_dirty();
                 return true;
             }
+            if pumpkin_data::book_cargo::take_refused() {
+                refused = refused.min(pumpkin_data::book_cargo::weight_floor(&item));
+            }
             if let Some(leftover) = Self::put_back(self, slot, one_item) {
                 // Slot is someone else's now and full -> drop as an item entity, never void.
                 let pos = self.position.to_centered_f64();
                 world.scatter_stack(pos.x, pos.y, pos.z, leftover);
             }
+        }
+        if refused < usize::MAX {
+            pumpkin_data::book_cargo::mark_refused();
         }
         false
     }

@@ -6,12 +6,14 @@
 //! 102400 by default.
 
 use std::cell::{Cell, RefCell};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pumpkin_nbt::tag::NbtTag;
+use pumpkin_util::text::{TextComponent, TextContent, style::Style};
 
 use crate::data_component_impl::{
-    BundleContentsImpl, WritableBookContentImpl, WrittenBookContentImpl,
+    BundleContentsImpl, DataComponentImpl, WritableBookContentImpl, WrittenBookContentImpl,
 };
 use crate::item_stack::ItemStack;
 
@@ -44,6 +46,11 @@ pub fn take_refused() -> bool {
     REFUSED.replace(false)
 }
 
+/// Puts back what [`take_refused`] took, for a caller further up.
+pub fn mark_refused() {
+    REFUSED.set(true);
+}
+
 /// A written or writable book, or a bundle holding one.
 #[must_use]
 pub fn holds_book(stack: &ItemStack) -> bool {
@@ -61,11 +68,12 @@ pub fn holds_book(stack: &ItemStack) -> bool {
 /// Bytes of a string once saved as JSON text.
 #[must_use]
 pub fn text_weight(text: &str) -> usize {
-    text.chars()
-        .map(|c| match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            '\0'..='\u{1f}' => 6,
-            _ => c.len_utf8(),
+    // Byte by byte: everything escaped is ASCII, and this runs on whole books every tick.
+    text.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+            0..=0x1f => 6,
+            _ => 1,
         })
         .sum()
 }
@@ -94,12 +102,133 @@ fn tag_weight(tag: &NbtTag) -> usize {
     }
 }
 
+/// A compound entry: its key, the index pointing at the value and the value.
+fn entry(key: &str, value: usize) -> usize {
+    text_weight(key) + 14 + value
+}
+
+/// What one more page adds, besides its text, to the weight of the pages of a book. Taken from
+/// the very function that writes the book, so the two cannot drift apart.
+fn page_overhead(one: &NbtTag, none: &NbtTag) -> usize {
+    tag_weight(one) - tag_weight(none)
+}
+
+fn writable_weight(book: &WritableBookContentImpl) -> usize {
+    static SIZES: LazyLock<(usize, usize)> = LazyLock::new(|| {
+        let with = |pages| WritableBookContentImpl { pages }.write_data();
+        let none = with(Vec::new());
+        (
+            tag_weight(&none),
+            page_overhead(&with(vec![String::new()]), &none),
+        )
+    });
+    let (empty, page) = *SIZES;
+    empty
+        + book
+            .pages
+            .iter()
+            .map(|p| page + text_weight(p))
+            .sum::<usize>()
+}
+
+/// The text of a component with no style and no children, which is what most pages are.
+fn plain_text(component: &TextComponent) -> Option<&str> {
+    match component.0.content.as_ref() {
+        TextContent::Text { text }
+            if component.0.extra.is_empty() && *component.0.style == Style::default() =>
+        {
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+fn written_weight(book: &WrittenBookContentImpl) -> usize {
+    let with = |pages| {
+        WrittenBookContentImpl {
+            title: book.title.clone(),
+            author: book.author.clone(),
+            generation: book.generation,
+            pages,
+            resolved: book.resolved,
+        }
+        .write_data()
+    };
+    static PLAIN_PAGE: LazyLock<usize> = LazyLock::new(|| {
+        let with = |pages| {
+            WrittenBookContentImpl {
+                title: String::new(),
+                author: String::new(),
+                generation: 0,
+                pages,
+                resolved: false,
+            }
+            .write_data()
+        };
+        page_overhead(&with(vec![TextComponent::text("")]), &with(Vec::new()))
+    });
+    let none = with(Vec::new());
+    let pages: usize = book
+        .pages
+        .iter()
+        .map(|page| match plain_text(page) {
+            Some(text) => *PLAIN_PAGE + text_weight(text),
+            // Styled: written out, only this page.
+            None => page_overhead(&with(vec![page.clone()]), &none),
+        })
+        .sum();
+    tag_weight(&none) + pages
+}
+
+fn component_weight(data: &dyn DataComponentImpl) -> usize {
+    let any = data.as_any();
+    if let Some(book) = any.downcast_ref::<WritableBookContentImpl>() {
+        writable_weight(book)
+    } else if let Some(book) = any.downcast_ref::<WrittenBookContentImpl>() {
+        written_weight(book)
+    } else {
+        tag_weight(&data.write_data())
+    }
+}
+
 /// An upper bound of the bytes an item takes in the saved player.
+///
+/// The same total as weighing `to_nbt`, without building it: book pages are only measured.
 #[must_use]
 pub fn weight(stack: &ItemStack) -> usize {
-    stack
-        .to_nbt()
-        .map_or(0, |nbt| tag_weight(&NbtTag::Compound(nbt)))
+    if stack.is_empty() {
+        return 0;
+    }
+    let components: usize = stack
+        .patch
+        .iter()
+        .filter(|(id, _)| id.is_persistent())
+        .map(|(id, data)| match data {
+            Some(data) => entry(id.to_name(), component_weight(data.as_ref())),
+            // A removed component is written as an empty compound.
+            None => entry(&format!("!{}", id.to_name()), 8),
+        })
+        .sum();
+    let id = 8 + "minecraft:".len() + stack.item.registry_key.len() + 2;
+    8 + entry("id", id) + entry("count", 8 + 20) + entry("components", 8 + components)
+}
+
+/// Never more than [`weight`]: only the length of each page, without reading it. Enough to
+/// refuse a book into a box that has no room for it at almost no cost.
+#[must_use]
+pub fn weight_floor(stack: &ItemStack) -> usize {
+    let writable = stack
+        .get_data_component::<WritableBookContentImpl>()
+        .map_or(0, |book| book.pages.iter().map(String::len).sum());
+    let written = stack
+        .get_data_component::<WrittenBookContentImpl>()
+        .map_or(0, |book| {
+            book.pages.iter().filter_map(plain_text).map(str::len).sum()
+        });
+    let bundled = stack
+        .get_data_component::<BundleContentsImpl>()
+        .map_or(0, |bundle| bundle.items.iter().map(weight_floor).sum());
+    writable + written + bundled
 }
 
 /// The weight of a slot of a box, weighed once: `cached` is zero until then, and whoever
@@ -143,9 +272,9 @@ pub fn fits(
         .filter(|(i, _)| *i != slot)
         .map(|(_, (stack, cached))| slot_weight(stack, cached))
         .sum();
-    // A box already past the limit refuses without weighing what comes in.
+    // Most refusals end at the floor, without weighing what comes in.
     let taken = others + BOX_OVERHEAD;
-    let fits = taken < limit && taken + incoming_weight(incoming) <= limit;
+    let fits = taken + weight_floor(incoming) < limit && taken + incoming_weight(incoming) <= limit;
     if !fits {
         REFUSED.set(true);
     }
@@ -213,6 +342,63 @@ mod tests {
             saved_bytes(&NbtTag::Compound(book.to_nbt().unwrap()), &mut tags);
             let saved = format!("[0,[{}]]", tags.join(",")).len();
             assert!(weight(&book) >= saved, "{} < {saved}", weight(&book));
+        }
+    }
+
+    #[test]
+    fn the_direct_weight_is_the_weight_of_what_is_written() {
+        use crate::data_component_impl::{CustomNameImpl, LoreImpl};
+
+        let text = "a\u{1}\"\\\n\té한 ".repeat(100);
+        let written = |pages: Vec<TextComponent>| {
+            let mut stack = ItemStack::new(3, &Item::WRITTEN_BOOK);
+            stack.set_data_component(WrittenBookContentImpl {
+                title: "título \"x\"".to_owned(),
+                author: "autor".to_owned(),
+                generation: 2,
+                pages,
+                resolved: true,
+            });
+            stack
+        };
+        let mut writable = ItemStack::new(1, &Item::WRITABLE_BOOK);
+        writable.set_data_component(WritableBookContentImpl {
+            pages: vec![text.clone(), String::new(), "x".to_owned()],
+        });
+        let mut blank = ItemStack::new(1, &Item::WRITABLE_BOOK);
+        blank.set_data_component(WritableBookContentImpl { pages: Vec::new() });
+        let mut named = writable.clone();
+        named.set_data_component(CustomNameImpl {
+            name: TextComponent::text("nome"),
+        });
+        named.set_data_component(LoreImpl {
+            lines: vec![TextComponent::text(text.clone())],
+        });
+        named
+            .patch
+            .push((crate::data_component::DataComponent::Damage, None));
+        let mut bundle = ItemStack::new(1, &Item::BUNDLE);
+        bundle.set_data_component(BundleContentsImpl::new(vec![named.clone()]));
+
+        for stack in [
+            ItemStack::new(64, &Item::DIAMOND),
+            writable,
+            blank,
+            written(vec![
+                TextComponent::text(text.clone()),
+                TextComponent::text(""),
+            ]),
+            written(vec![
+                TextComponent::text(text.clone()).bold(),
+                TextComponent::text("a").add_child(TextComponent::text("b")),
+            ]),
+            written(Vec::new()),
+            named,
+            bundle,
+        ] {
+            let built = tag_weight(&NbtTag::Compound(stack.to_nbt().unwrap()));
+            assert!(weight_floor(&stack) <= weight(&stack));
+            assert_eq!(weight(&stack), built, "{}", stack.item.registry_key);
         }
     }
 
