@@ -572,6 +572,7 @@ mod tests {
         CSetContainerContent, CSetContainerProperty, CSetContainerSlot, CSetCursorItem,
         CSetPlayerInventory, CSetSelectedSlot,
     };
+    use pumpkin_protocol::java::server::play::SlotActionType;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicI32;
 
@@ -841,5 +842,110 @@ mod tests {
         // Renaming only is capped at 39 even with high repair cost
         assert_eq!(handler.get_cost(), 39);
         assert!(!anvil_inv.get_stack(2).is_empty());
+    }
+
+    fn temporary(mut stack: ItemStack) -> ItemStack {
+        let mut data = pumpkin_nbt::compound::NbtCompound::new();
+        data.put_long("expires", 1);
+        stack.set_data_component(pumpkin_data::data_component_impl::CustomDataImpl::new(data));
+        stack
+    }
+
+    fn enchanted(item: &'static Item, enchantment: &'static Enchantment) -> ItemStack {
+        let mut stack = ItemStack::new(1, item);
+        if stack.is_damageable() {
+            stack.set_damage(100);
+        }
+        set_enchantments(&mut stack, vec![(enchantment, 3)]);
+        stack
+    }
+
+    /// Puts both items in, then clicks the result. Returns whether it was offered, and checks that
+    /// a refused one leaves the inputs and the experience where they were.
+    fn take_result(
+        handler: &mut dyn ScreenHandler,
+        inventory: &SimpleInventory,
+        player: &DummyPlayer,
+        first: ItemStack,
+        second: ItemStack,
+    ) -> Option<ItemStack> {
+        let (kept_first, kept_second) = (first.clone(), second.clone());
+        inventory.set_stack(0, first);
+        inventory.set_stack(1, second);
+        // Any click makes the handler work the result out; this one is outside the window.
+        handler.on_slot_click(-999, 0, SlotActionType::Pickup, player);
+        if let Some(grindstone) = handler
+            .as_any_mut()
+            .downcast_mut::<crate::grindstone_screen_handler::GrindstoneScreenHandler>(
+        ) {
+            grindstone.create_result();
+        }
+        let offered = inventory.get_stack(2);
+        handler.on_slot_click(2, 0, SlotActionType::Pickup, player);
+        if offered.is_empty() {
+            assert!(inventory.get_stack(0).are_equal(&kept_first));
+            assert!(inventory.get_stack(1).are_equal(&kept_second));
+            assert_eq!(player.experience_level(), 30);
+            assert!(
+                handler
+                    .get_behaviour()
+                    .cursor_stack
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            );
+            return None;
+        }
+        Some(offered)
+    }
+
+    /// The second item is consumed and its `custom_data` with it, so a temporary item there would
+    /// hand its enchantments to a permanent one. A mark on the first item stays on the result.
+    #[test]
+    fn second_item_with_custom_data_gives_no_result() {
+        let sharpness = Enchantment::from_name("minecraft:sharpness").unwrap();
+        let sword = || enchanted(&Item::DIAMOND_SWORD, sharpness);
+        let book = || enchanted(&Item::ENCHANTED_BOOK, sharpness);
+        for grindstone in [false, true] {
+            let mut cases = vec![
+                (sword(), sword(), true),
+                (temporary(sword()), sword(), true),
+                (sword(), temporary(sword()), false),
+                (temporary(sword()), temporary(sword()), false),
+            ];
+            if !grindstone {
+                cases.push((sword(), book(), true));
+                cases.push((sword(), temporary(book()), false));
+            }
+            for (first, second, allowed) in cases {
+                let player = DummyPlayer::new(30, false);
+                let inventory = Arc::new(SimpleInventory::new(3));
+                let marked = first
+                    .get_data_component::<pumpkin_data::data_component_impl::CustomDataImpl>()
+                    .is_some();
+                let result = if grindstone {
+                    let mut handler =
+                        crate::grindstone_screen_handler::GrindstoneScreenHandler::new(
+                            1,
+                            &player.inventory,
+                            inventory.clone(),
+                        );
+                    take_result(&mut handler, &inventory, &player, first, second)
+                } else {
+                    let mut handler =
+                        AnvilScreenHandler::new(1, &player.inventory, inventory.clone());
+                    take_result(&mut handler, &inventory, &player, first, second)
+                };
+                assert_eq!(result.is_some(), allowed, "grindstone: {grindstone}");
+                if let Some(result) = result {
+                    assert_eq!(
+                        result
+                            .get_data_component::<pumpkin_data::data_component_impl::CustomDataImpl>()
+                            .is_some(),
+                        marked
+                    );
+                }
+            }
+        }
     }
 }
