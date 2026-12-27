@@ -41,20 +41,142 @@ struct Running {
     warned: bool,
 }
 
+/// Every watch still alive, for the one thread that looks for stuck calls.
+static WATCHED: Mutex<Vec<Weak<CallWatch>>> = Mutex::new(Vec::new());
+
 impl CallWatch {
+    /// A watch the background thread looks at. A thread of its own, so that it still runs when
+    /// wasm holds the runtime's workers.
+    pub fn watched() -> Arc<Self> {
+        static THREAD: Once = Once::new();
+        let watch = Arc::new(Self::default());
+        WATCHED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(&watch));
+        THREAD.call_once(|| {
+            if let Err(error) = std::thread::Builder::new()
+                .name("plugin-call-watch".to_string())
+                .spawn(look_for_stuck_calls)
+            {
+                tracing::error!(%error, "Stuck plugin calls will not be reported");
+            }
+        });
+        watch
+    }
+
+    pub fn set_name(&self, name: &str) {
+        let _ = self.name.set(name.to_owned());
+    }
+
+    fn name(&self) -> &str {
+        self.name.get().map_or("?", String::as_str)
+    }
+
+    /// Times one call, until the guard is dropped.
+    pub fn start(self: &Arc<Self>, what: &'static str) -> CallGuard {
+        CallGuard {
+            id: self.begin(what, Instant::now()),
+            watch: Arc::clone(self),
+        }
+    }
+
+    fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn begin(&self, what: &'static str, now: Instant) -> u64 {
-        let _ = (what, now);
-        0
+        let mut calls = self.calls();
+        let id = calls.next;
+        calls.next += 1;
+        calls.running.push(Running {
+            id,
+            what,
+            start: now,
+            warned: false,
+        });
+        id
     }
 
     fn finish(&self, id: u64, now: Instant) -> Option<Report> {
-        let _ = (id, now);
-        None
+        let mut calls = self.calls();
+        let index = calls.running.iter().position(|call| call.id == id)?;
+        let call = calls.running.swap_remove(index);
+        let elapsed = now.saturating_duration_since(call.start);
+        (elapsed > SLOW && calls.may_write(now)).then_some(Report {
+            what: call.what,
+            elapsed,
+        })
     }
 
+    /// The oldest call running for too long that has not had its line.
     fn stuck(&self, now: Instant) -> Option<Report> {
-        let _ = now;
-        None
+        let mut calls = self.calls();
+        let call = calls
+            .running
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| !call.warned && now.saturating_duration_since(call.start) > STUCK)
+            .min_by_key(|(_, call)| call.start)
+            .map(|(index, _)| index)?;
+        if !calls.may_write(now) {
+            return None;
+        }
+        let call = &mut calls.running[call];
+        call.warned = true;
+        Some(Report {
+            what: call.what,
+            elapsed: now.saturating_duration_since(call.start),
+        })
+    }
+}
+
+impl Calls {
+    fn may_write(&mut self, now: Instant) -> bool {
+        let quiet = self
+            .last_line
+            .is_none_or(|last| now.saturating_duration_since(last) >= QUIET);
+        if quiet {
+            self.last_line = Some(now);
+        }
+        quiet
+    }
+}
+
+fn look_for_stuck_calls() {
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let watches: Vec<_> = {
+            let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+            watched.retain(|watch| watch.strong_count() > 0);
+            watched.iter().filter_map(Weak::upgrade).collect()
+        };
+        for watch in watches {
+            if let Some(Report { what, elapsed }) = watch.stuck(Instant::now()) {
+                tracing::warn!(
+                    "Plugin {} is still in {what} after {} ms",
+                    watch.name(),
+                    elapsed.as_millis()
+                );
+            }
+        }
+    }
+}
+
+pub struct CallGuard {
+    watch: Arc<CallWatch>,
+    id: u64,
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        if let Some(Report { what, elapsed }) = self.watch.finish(self.id, Instant::now()) {
+            tracing::warn!(
+                "Plugin {} took {} ms in {what}",
+                self.watch.name(),
+                elapsed.as_millis()
+            );
+        }
     }
 }
 

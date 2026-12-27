@@ -80,6 +80,16 @@ enum QueuedEventInner {
 }
 
 impl QueuedEvent {
+    /// The event's name, while dispatch still holds it.
+    #[must_use]
+    pub fn name(&self) -> Option<&'static str> {
+        let payload = match &self.0 {
+            QueuedEventInner::ReadOnly(guard) => guard.payload(),
+            QueuedEventInner::ReadWrite(guard) => guard.payload(),
+        };
+        payload.map(Payload::get_name)
+    }
+
     /// Borrows a live event of the requested type for one synchronous host accessor.
     ///
     /// Returns `None` if the type differs or dispatch has reclaimed the payload.

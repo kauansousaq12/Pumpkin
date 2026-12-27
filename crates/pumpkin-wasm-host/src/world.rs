@@ -133,12 +133,14 @@ impl WasmChunkGenerator {
 
         let plugin = Arc::clone(&self.plugin);
         let generator_id = self.generator_id;
+        let calls = std::sync::Arc::clone(&plugin.calls);
         let run = async {
             let result = self
                 .plugin
                 .store
                 .call_guest(move |mut guest| {
                     Box::pin(async move {
+                        let _call = calls.start("world generation");
                         let (buffer_resource, buffer_rep) = guest.with(|mut store| {
                             let resource = store.data_mut().add(chunk_buffer)?;
                             let rep = resource.rep();

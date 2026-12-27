@@ -234,11 +234,13 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
                 .between_points("a plugin task")
                 .await,
         );
+        let calls = std::sync::Arc::clone(&plugin.calls);
         let plugin_instance = plugin.plugin_instance.clone();
         if let Err(error) = plugin
             .store
             .call_guest(move |mut guest| {
                 Box::pin(async move {
+                    let _call = calls.start("a task");
                     let instance = guest_exports::<crate::Plugin>(&plugin_instance)?;
                     let server_resource =
                         guest.with(|mut store| store.data_mut().add(server_clone))?;

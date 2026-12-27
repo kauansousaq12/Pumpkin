@@ -35,11 +35,13 @@ impl CustomWasmGoal {
         let plugin = self.plugin.clone();
         let goal_id = self.goal_id;
         let run = async move {
+            let calls = std::sync::Arc::clone(&plugin.calls);
             let plugin_for_call = Arc::clone(&plugin);
             if let Err(error) = plugin
                 .store
                 .call_guest(move |mut guest| {
                     Box::pin(async move {
+                        let _call = calls.start("a mob goal");
                         let (server_resource, entity_resource) = guest.with(|mut store| {
                             let server = store.data_mut().server.clone().ok_or_else(|| {
                                 wasmtime::Error::msg("Wasm plugin server is not available")
