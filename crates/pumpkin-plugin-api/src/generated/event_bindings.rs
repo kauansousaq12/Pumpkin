@@ -289,6 +289,7 @@ event_kinds! {
         PotionSplashEvent => PotionSplash, get_potion_splash, set_potion_splash;
         RaidStopEvent => RaidStop, get_raid_stop, set_raid_stop;
         SavePointFinishedEvent => SavePointFinished, get_save_point_finished, set_save_point_finished;
+        PlayerTrackingEvent => PlayerTracking, get_player_tracking, set_player_tracking;
     }
     extensions {
         PlayerTeleportEvent => teleport_details, set_teleport_details, TeleportDetails;

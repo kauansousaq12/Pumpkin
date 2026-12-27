@@ -1,6 +1,7 @@
 use crate::{
     plugin::server::{
-        server_tick_end::ServerTickEndEvent, server_tick_start::ServerTickStartEvent,
+        player_tracking::PlayerTrackingEvent, server_tick_end::ServerTickEndEvent,
+        server_tick_start::ServerTickStartEvent,
     },
     server::Server,
 };
@@ -127,6 +128,18 @@ impl Ticker {
                 server
                     .runtime
                     .block_on(server.game_test_driver.tick(server));
+            }
+
+            let changes = std::mem::take(
+                &mut *server
+                    .tracking_changes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if !changes.is_empty() {
+                server
+                    .plugin_manager
+                    .fire_blocking(server, PlayerTrackingEvent::new(changes));
             }
 
             let tick_duration_nanos = elapsed_nanos(base) - tick_start_nanos;
