@@ -938,6 +938,18 @@ impl DatapackManager {
         {
             test_instances.registry_entries = self.get_test_instance_registry_entries();
         }
+        // Our own game tests stay on the server: they are in the newest format, which no
+        // translator rewrites, and an older client drops with "Failed to load registries".
+        for registry in &mut registries {
+            if matches!(
+                registry.registry_id.as_str(),
+                "minecraft:test_environment" | "minecraft:test_instance"
+            ) {
+                registry
+                    .registry_entries
+                    .retain(|entry| !entry.entry_id.starts_with("pumpkin:"));
+            }
+        }
         registries
     }
 
@@ -3619,6 +3631,63 @@ mod tests {
                 "trade rebalance must load loot tables"
             );
         }
+    }
+
+    #[test]
+    fn our_game_tests_are_not_sent_to_the_client() {
+        let manager = super::DatapackManager::new();
+        let mut environments = std::collections::HashMap::new();
+        super::test_loader::load_test_environments(&mut environments);
+        assert!(!environments.is_empty());
+        let owner = environments
+            .values()
+            .next()
+            .cloned()
+            .expect("an environment");
+        environments.insert("dono:ambiente".to_string(), owner);
+        for (id, entry) in environments {
+            manager
+                .register_dynamic_registry_entry(
+                    "minecraft:test_environment",
+                    id,
+                    entry.data.expect("data"),
+                    u32::MAX,
+                )
+                .expect("registered");
+        }
+        {
+            let mut instances = manager
+                .test_instances
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            super::test_loader::load_embedded_test_instances(&mut instances);
+            let owner = instances.values().next().cloned().expect("an instance");
+            instances.insert("dono:teste".to_string(), owner);
+        }
+
+        let synced = manager.get_all_synced_registries();
+
+        let outside: Vec<_> = synced
+            .iter()
+            .flat_map(|registry| &registry.registry_entries)
+            .map(|entry| entry.entry_id.as_str())
+            .filter(|id| !id.starts_with("minecraft:"))
+            .collect();
+        assert_eq!(outside, ["dono:ambiente", "dono:teste"]);
+        for registry in ["minecraft:test_environment", "minecraft:test_instance"] {
+            assert!(
+                synced.iter().any(|r| r.registry_id == registry),
+                "{registry}"
+            );
+        }
+        // The server keeps them, for the game tests.
+        assert!(manager.has_dynamic_registry_entry("minecraft:test_environment", "dono:ambiente"));
+        assert!(
+            manager
+                .get_test_instance_registry_entries()
+                .iter()
+                .any(|entry| entry.entry_id.starts_with("pumpkin:"))
+        );
     }
 
     #[test]
