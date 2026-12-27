@@ -5821,11 +5821,9 @@ impl Entity {
         source_world
             .entity_tracker
             .remove_entity(old_arc.as_ref(), source_world);
-        source_world.entities.rcu(|current_entities| {
-            let mut new_entities = (**current_entities).clone();
-            new_entities.retain(|e| e.get_entity().entity_id != self.entity_id);
-            new_entities
-        });
+        source_world
+            .entities
+            .remove(self.entity_id, &source_world.entity_index);
         if let Some(mob) = old_arc.get_mob() {
             mob.get_mob_entity().finish_removal(mob);
         }

@@ -4664,6 +4664,18 @@ impl World {
             .enumerate()
             .map(|(rank, (_, entity_id))| (*entity_id, rank))
             .collect();
+        // Already last and in order: rewriting the list would rebuild the index.
+        let entities = self.entities.load();
+        let tail = &entities[entities.len().saturating_sub(rank.len())..];
+        if tail.len() == rank.len()
+            && tail
+                .iter()
+                .enumerate()
+                .all(|(i, entity)| rank.get(&entity.get_entity().entity_id) == Some(&i))
+        {
+            return;
+        }
+        drop(entities);
         self.entities.rcu(|current_entities| {
             let (mut spawned, mut kept): (Vec<_>, Vec<_>) = current_entities
                 .iter()
@@ -4790,10 +4802,9 @@ impl World {
         let Some(pending_guard) =
             self.entity_index
                 .try_claim_entity_uuid(base_entity.entity_uuid, || {
-                    self.entities
-                        .load()
-                        .iter()
-                        .any(|e| e.get_entity().entity_uuid == base_entity.entity_uuid)
+                    self.entity_index
+                        .by_uuid(&self.entities, base_entity.entity_uuid)
+                        .is_some()
                         || self
                             .players
                             .load()
@@ -4929,22 +4940,17 @@ impl World {
         if chunks_set.is_empty() {
             return;
         }
-        let mut entities_to_remove = Vec::new();
-
-        self.entities.rcu(|current_entities| {
-            entities_to_remove.clear();
-            let mut new_entities = (**current_entities).clone();
-            new_entities.retain(|entity| {
-                let pos = saved_chunk_pos(entity.as_ref());
-                if chunks_set.contains(&pos) {
-                    entities_to_remove.push(entity.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            new_entities
-        });
+        let entities_to_remove: Vec<_> = self
+            .entities
+            .load()
+            .iter()
+            .filter(|entity| chunks_set.contains(&saved_chunk_pos(entity.as_ref())))
+            .cloned()
+            .collect();
+        for entity in &entities_to_remove {
+            self.entities
+                .remove(entity.get_entity().entity_id, &self.entity_index);
+        }
 
         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
             .await;

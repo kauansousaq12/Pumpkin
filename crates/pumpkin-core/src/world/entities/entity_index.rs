@@ -702,7 +702,8 @@ impl EntityIndex {
 mod tests {
     use super::*;
     use crate::entity::{
-        Entity, ai::test_support::world, interaction::InteractionEntity, passive::cow::CowEntity,
+        Entity, RemovalReason, ai::test_support::world, interaction::InteractionEntity,
+        passive::cow::CowEntity, r#type::from_type,
     };
     use pumpkin_data::entity::EntityType;
     use pumpkin_util::math::vector3::Vector3;
@@ -713,6 +714,169 @@ mod tests {
             .iter()
             .map(|entity| entity.get_entity().entity_id)
             .collect()
+    }
+
+    /// What the live index of `world` answers against an index built from scratch on the
+    /// same list, for one box and every entity that ever existed.
+    fn assert_as_rebuilt(
+        world: &crate::world::World,
+        area: BoundingBox,
+        ever: &[(i32, Uuid)],
+        round: usize,
+    ) {
+        let live = &world.entity_index;
+        // Asked first, while spawns and removals are still queued.
+        let boxed: Vec<_> = ids_of(live.query(&world.entities, area));
+        let heard: Vec<_> = ids_of(live.listeners(&world.entities, area));
+        let mobs: Vec<_> = ids_of(live.mobs(&world.entities).into_iter());
+        let by_id: Vec<_> = ever
+            .iter()
+            .map(|&(id, _)| live.by_id(&world.entities, id).is_some())
+            .collect();
+        let by_uuid: Vec<_> = ever
+            .iter()
+            .map(|&(_, uuid)| {
+                live.by_uuid(&world.entities, uuid)
+                    .map(|e| e.get_entity().entity_id)
+            })
+            .collect();
+
+        let fresh = EntityIndex::default();
+        let list = EntityList::new();
+        list.store(world.entities.load_full());
+        assert_eq!(
+            boxed,
+            ids_of(fresh.query(&list, area)),
+            "round {round}: box"
+        );
+        assert_eq!(
+            heard,
+            ids_of(fresh.listeners(&list, area)),
+            "round {round}: listeners"
+        );
+        assert_eq!(
+            mobs,
+            ids_of(fresh.mobs(&list).into_iter()),
+            "round {round}: mobs"
+        );
+        for (i, &(id, uuid)) in ever.iter().enumerate() {
+            assert_eq!(
+                by_id[i],
+                fresh.by_id(&list, id).is_some(),
+                "round {round}: id {id}"
+            );
+            assert_eq!(
+                by_uuid[i],
+                fresh.by_uuid(&list, uuid).map(|e| e.get_entity().entity_id),
+                "round {round}: uuid of {id}"
+            );
+        }
+    }
+
+    fn ids_of(entities: impl Iterator<Item = Arc<dyn EntityBase>>) -> Vec<i32> {
+        entities.map(|e| e.get_entity().entity_id).collect()
+    }
+
+    /// Thousands of random spawns, unloads, deaths, moves between sections and changes of
+    /// world leave the index updated in place equal to one built from scratch.
+    #[tokio::test]
+    async fn an_index_updated_in_place_answers_like_a_rebuilt_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folders = [tempfile::tempdir()?, tempfile::tempdir()?];
+        let worlds = [world(&folders[0]), world(&folders[1])];
+        let kinds = [
+            &EntityType::COW,
+            &EntityType::ZOMBIE,
+            &EntityType::ITEM,
+            &EntityType::ARROW,
+            &EntityType::WARDEN,
+            &EntityType::ENDER_DRAGON,
+        ];
+        let mut seed = 0x5eed_u64;
+        let mut random = move |below: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        let mut live: [Vec<Arc<dyn EntityBase>>; 2] = [Vec::new(), Vec::new()];
+        let mut ever = Vec::new();
+        let mut operations = 0;
+        for round in 0..600 {
+            for _ in 0..random(12) {
+                operations += 1;
+                let w = random(2) as usize;
+                let at = Vector3::new(
+                    random(96) as f64 - 48.0,
+                    random(32) as f64 + 56.0,
+                    random(96) as f64 - 48.0,
+                );
+                let roll = random(20);
+                if roll < 7 || live[w].is_empty() {
+                    let kind = kinds[random(kinds.len() as u64) as usize];
+                    let entity = from_type(kind, at, &worlds[w], Uuid::new_v4());
+                    worlds[w].spawn_entity(entity.clone());
+                    let base = entity.get_entity();
+                    ever.push((base.entity_id, base.entity_uuid));
+                    live[w].push(entity);
+                    continue;
+                }
+                let chosen = random(live[w].len() as u64) as usize;
+                match roll {
+                    7..=13 => live[w][chosen].get_entity().set_pos(at),
+                    14..=15 => {
+                        let gone = live[w].remove(chosen);
+                        worlds[w].remove_entity_with_reason(
+                            gone.as_ref(),
+                            RemovalReason::UnloadedToChunk,
+                        );
+                    }
+                    16..=17 => {
+                        let dead = live[w].remove(chosen);
+                        worlds[w].remove_entity_with_reason(dead.as_ref(), RemovalReason::Killed);
+                    }
+                    // Another world gets a new entity with the same UUID, as a portal does.
+                    _ => {
+                        let old = live[w].remove(chosen);
+                        let base = old.get_entity();
+                        worlds[w]
+                            .entities
+                            .remove(base.entity_id, &worlds[w].entity_index);
+                        let to = 1 - w;
+                        let new = from_type(base.entity_type, at, &worlds[to], base.entity_uuid);
+                        worlds[to].spawn_entity(new.clone());
+                        ever.push((new.get_entity().entity_id, base.entity_uuid));
+                        live[to].push(new);
+                    }
+                }
+            }
+            let low = Vector3::new(random(96) as f64 - 56.0, 40.0, random(96) as f64 - 56.0);
+            let size = random(40) as f64 + 1.0;
+            let area = BoundingBox::new(low, low.add_raw(size, 64.0, size));
+            // Only recent entities, so the check does not grow with the history.
+            let recent = &ever[ever.len().saturating_sub(64)..];
+            for (w, world) in worlds.iter().enumerate() {
+                assert_as_rebuilt(world, area, recent, round);
+                assert_eq!(
+                    ids_of(world.entities.load().iter().cloned()),
+                    ids_of(live[w].iter().cloned()),
+                    "round {round}: list"
+                );
+            }
+        }
+        assert!(operations > 3000, "{operations} operations");
+        // Built once, then updated: a rebuild only to compact the holes of removals.
+        for world in &worlds {
+            assert!(
+                world.entity_index.rebuilds() <= 3,
+                "{}",
+                world.entity_index.rebuilds()
+            );
+        }
+        for world in &worlds {
+            world.level.shutdown().await;
+        }
+        Ok(())
     }
 
     #[tokio::test]
