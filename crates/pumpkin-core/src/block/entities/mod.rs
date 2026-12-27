@@ -834,8 +834,11 @@ mod test {
         let mut saved = NbtCompound::new();
         saved.put_string("CustomName", "stored".to_string());
 
-        let containers: [Arc<dyn BlockEntity>; 12] = [
+        let containers: [Arc<dyn BlockEntity>; 15] = [
             Arc::new(ChestBlockEntity::new(position)),
+            Arc::new(super::lectern::LecternBlockEntity::new(position)),
+            Arc::new(super::jukebox::JukeboxBlockEntity::new(position)),
+            Arc::new(super::chiseled_bookshelf::ChiseledBookshelfBlockEntity::new(position)),
             Arc::new(TrappedChestBlockEntity::new(position)),
             Arc::new(BarrelBlockEntity::new(position)),
             Arc::new(ShulkerBoxBlockEntity::new(position)),

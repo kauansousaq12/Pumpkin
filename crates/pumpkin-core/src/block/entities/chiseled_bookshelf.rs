@@ -122,6 +122,14 @@ impl BlockEntity for ChiseledBookshelfBlockEntity {
         let _ = self.world.set(world);
     }
 
+    fn sends_saved_update_tag() -> bool {
+        false
+    }
+
+    fn update_packet_nbt(&self) -> Option<NbtCompound> {
+        None
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

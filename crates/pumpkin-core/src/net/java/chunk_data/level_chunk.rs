@@ -305,6 +305,41 @@ mod tests {
     }
 
     #[test]
+    fn chunk_data_hides_what_is_inside_containers() -> Result<(), Box<dyn std::error::Error>> {
+        let chunk = ChunkData::empty(0, 0);
+        let containers = [
+            "chest",
+            "barrel",
+            "hopper",
+            "furnace",
+            "shulker_box",
+            "lectern",
+            "jukebox",
+            "chiseled_bookshelf",
+        ];
+        for (x, name) in containers.iter().chain(&["sign"]).enumerate() {
+            let mut saved = NbtCompound::new();
+            saved.put_string("id", format!("minecraft:{name}"));
+            saved.put_string("Probe", format!("inside-{name}"));
+            chunk
+                .pending_block_entities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(BlockPos::new(x as i32, 64, 0), saved);
+        }
+        let biomes = test_biomes(&chunk);
+        let mut buf = Vec::new();
+        CChunkData::new(&chunk, &biomes, true)
+            .write_packet_data(&mut buf, &JavaMinecraftVersion::V_26_4_1)?;
+        let sent = String::from_utf8_lossy(&buf);
+        for name in containers {
+            assert!(!sent.contains(&format!("inside-{name}")), "{name} leaked");
+        }
+        assert!(sent.contains("inside-sign"));
+        Ok(())
+    }
+
+    #[test]
     fn trial_spawner_chunk_only_exposes_display_data_and_active_timer()
     -> Result<(), Box<dyn std::error::Error>> {
         let chunk = ChunkData::empty(0, 0);

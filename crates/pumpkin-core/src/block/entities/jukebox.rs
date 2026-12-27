@@ -193,6 +193,14 @@ impl BlockEntity for JukeboxBlockEntity {
         self.is_dirty() || self.playback_position_changed(saved)
     }
 
+    fn sends_saved_update_tag() -> bool {
+        false
+    }
+
+    fn update_packet_nbt(&self) -> Option<NbtCompound> {
+        None
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
