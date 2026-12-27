@@ -2923,10 +2923,23 @@ mod tests {
         // Spectators are hidden from everyone who is not one.
         tracked()?.add_pairing(&viewer);
         taken();
-        tracked()?.update_player(&viewer, &world);
+        // The distance check alone: the test players have no chunk sent to them.
+        let look = |tracked: &TrackedEntity| {
+            let pos = target.get_entity().pos.load();
+            tracked.update_player_in_view(
+                &viewer,
+                pos,
+                10,
+                target.get_entity().chunk_pos.load(),
+                pos,
+                160,
+                false,
+            );
+        };
+        look(tracked()?.as_ref());
         assert_eq!(taken(), vec![]);
         seen.gamemode.store(GameMode::Spectator);
-        tracked()?.update_player(&viewer, &world);
+        look(tracked()?.as_ref());
         assert_eq!(taken(), vec![off]);
         seen.gamemode.store(GameMode::Survival);
 
@@ -2956,6 +2969,7 @@ mod tests {
     /// `cargo test -p pumpkin-core --release tracking_event_cost -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "measurement"]
+    #[allow(clippy::print_stdout)]
     async fn tracking_event_cost() -> Result<(), Box<dyn std::error::Error>> {
         const PAIRS: i32 = 200 * 199;
         let folder = tempfile::tempdir()?;
