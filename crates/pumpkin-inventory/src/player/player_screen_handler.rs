@@ -276,6 +276,7 @@ impl ScreenHandler for PlayerScreenHandler {
 mod tests {
     use super::*;
     use crate::entity_equipment::EntityEquipment;
+    use crate::sync_handler::SyncHandler;
     use pumpkin_data::Enchantment;
     use pumpkin_data::data_component_impl::{EnchantmentsImpl, IDSet, IdOr};
     use pumpkin_data::entity::EntityType;
@@ -289,6 +290,10 @@ mod tests {
     use pumpkin_protocol::java::server::play::SlotActionType;
     use std::borrow::Cow;
     use std::sync::Mutex;
+
+    thread_local! {
+        static SENT: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     struct TestPlayer {
         inventory: Arc<PlayerInventory>,
@@ -318,7 +323,9 @@ mod tests {
         }
         fn set_enchantment_seed(&self, _seed: i32) {}
         fn enqueue_inventory_packet(&self, _: &CSetContainerContent, _: Option<WindowType>) {}
-        fn enqueue_slot_packet(&self, _: &CSetContainerSlot, _: Option<WindowType>, _: usize) {}
+        fn enqueue_slot_packet(&self, _: &CSetContainerSlot, _: Option<WindowType>, slot: usize) {
+            SENT.with_borrow_mut(|sent| sent.push(slot));
+        }
         fn enqueue_cursor_packet(&self, _: &CSetCursorItem) {}
         fn enqueue_property_packet(&self, _: &CSetContainerProperty, _: Option<WindowType>) {}
         fn enqueue_slot_set_packet(&self, _: &CSetPlayerInventory) {}
@@ -425,5 +432,89 @@ mod tests {
         handler.on_slot_click(-999, 2, SlotActionType::QuickCraft, &player); // end left drag
         assert_eq!(handler.get_slot(12).get_stack().item_count, 1);
         assert_eq!(handler.get_slot(13).get_stack().item_count, 1);
+    }
+
+    /// One tick: exactly `changed` goes to the client, the mirrors match, and the next tick is
+    /// silent.
+    fn tick_sends(handler: &mut PlayerScreenHandler, changed: &[usize], what: &str) {
+        SENT.with_borrow_mut(Vec::clear);
+        handler.send_content_updates();
+        assert_eq!(SENT.with_borrow(Clone::clone), changed, "{what}");
+        for i in 0..handler.get_behaviour().slots.len() {
+            let real = handler.get_slot(i).get_cloned_stack();
+            let behaviour = handler.get_behaviour();
+            assert!(behaviour.tracked_stacks[i].are_equal(&real), "{what}: {i}");
+            if let Some(sent) = &behaviour.previous_tracked_stacks[i].received_stack {
+                assert!(sent.are_equal(&real), "{what}: {i}");
+            }
+        }
+        SENT.with_borrow_mut(Vec::clear);
+        handler.send_content_updates();
+        assert!(SENT.with_borrow(Vec::is_empty), "{what}: sent twice");
+    }
+
+    #[test]
+    fn every_change_reaches_the_client_once() {
+        use crate::inventory::{Clearable, Inventory};
+        use pumpkin_data::data_component_impl::{ContainerImpl, CustomNameImpl, DamageImpl};
+        use pumpkin_util::text::TextComponent;
+
+        let (mut handler, player) = make_handler(false);
+        let player = Arc::new(player);
+        let inv = player.inventory.clone();
+        let sync = Arc::new(SyncHandler::new());
+        sync.store_player(player);
+        handler.update_sync_handler(sync);
+        tick_sends(&mut handler, &[], "nothing yet");
+
+        inv.set_stack(0, ItemStack::new(10, &Item::DIAMOND_SWORD));
+        tick_sends(&mut handler, &[36], "given by a plugin");
+        let change = |f: &dyn Fn(&mut ItemStack)| {
+            let mut stack = inv.get_stack(0);
+            f(&mut stack);
+            inv.set_stack(0, stack);
+        };
+        change(&|s| s.set_data_component(DamageImpl { damage: 3 }));
+        tick_sends(&mut handler, &[36], "durability");
+        change(&|s| {
+            s.set_data_component(CustomNameImpl {
+                name: TextComponent::text("Nome"),
+            });
+        });
+        tick_sends(&mut handler, &[36], "name");
+        change(&|s| {
+            let sharpness = Enchantment::from_name("minecraft:sharpness").unwrap();
+            s.set_data_component(EnchantmentsImpl {
+                enchantment: Cow::Owned(vec![(sharpness, 1)]),
+            });
+        });
+        tick_sends(&mut handler, &[36], "enchantment");
+        let half = inv.remove_stack_specific(0, 5);
+        tick_sends(&mut handler, &[36], "split");
+        inv.set_stack(9, half);
+        tick_sends(&mut handler, &[9], "the other half");
+        let moved = inv.remove_stack(0);
+        inv.set_stack(10, moved);
+        tick_sends(&mut handler, &[10, 36], "move");
+        inv.set_stack(39, ItemStack::new(1, &Item::DIAMOND_HELMET));
+        inv.set_stack(40, ItemStack::new(1, &Item::SHIELD));
+        tick_sends(&mut handler, &[5, 45], "armour and off hand");
+
+        let boxed = |count| {
+            let mut stack = ItemStack::new(1, &Item::SHULKER_BOX);
+            stack.set_data_component(ContainerImpl {
+                items: vec![(0, ItemStack::new(count, &Item::DIAMOND))],
+            });
+            stack
+        };
+        inv.set_stack(11, boxed(1));
+        tick_sends(&mut handler, &[11], "box");
+        inv.set_stack(11, boxed(2));
+        tick_sends(&mut handler, &[11], "inside the box");
+
+        inv.clear();
+        tick_sends(&mut handler, &[5, 9, 10, 11, 45], "death");
+        inv.set_stack(9, ItemStack::new(64, &Item::STONE));
+        tick_sends(&mut handler, &[9], "loaded again");
     }
 }

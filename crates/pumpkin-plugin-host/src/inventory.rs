@@ -850,3 +850,75 @@ impl PlayerInventory {
         self.set_off_hand(None).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pumpkin_data::data_component_impl::{ContainerImpl, WritableBookContentImpl};
+    use pumpkin_data::item::Item;
+    use pumpkin_inventory::{
+        entity_equipment::EntityEquipment, 
+        player::ender_chest_inventory::EnderChestInventory,
+        player::player_inventory::PlayerInventory,
+    };
+
+    /// A shulker box with about 100 KB of books.
+    fn full_box() -> Stack {
+        let mut book = Stack::new(1, &Item::WRITABLE_BOOK);
+        book.set_data_component(WritableBookContentImpl {
+            pages: vec!["a".repeat(1000); 33],
+        });
+        let mut stack = Stack::new(1, &Item::SHULKER_BOX);
+        stack.set_data_component(ContainerImpl {
+            items: (0..3).map(|slot| (slot, book.clone())).collect(),
+        });
+        stack
+    }
+
+    fn carried() -> PlayerInventory {
+        PlayerInventory::new(
+            Arc::new(std::sync::Mutex::new(EntityEquipment::new())),
+            Arc::new(pumpkin_inventory::build_equipment_slots()),
+        )
+    }
+
+    #[test]
+    fn a_removed_stack_comes_out_once_and_whole() {
+        let main = carried();
+        let ender = EnderChestInventory::new();
+        for inventory in [&main as &dyn Storage, &ender] {
+            let original = full_box();
+            inventory.set_stack(5, original.clone());
+
+            let removed = remove_stack(inventory, 5).expect("the box");
+
+            assert!(removed.blocking_lock().are_equal(&original));
+            assert!(inventory.get_stack(5).is_empty());
+            assert!(remove_stack(inventory, 5).is_none(), "came out twice");
+        }
+    }
+
+    /// Taking 45 full boxes, by copying and clearing as before and by moving them out.
+    #[test]
+    #[ignore = "measure"]
+    #[allow(clippy::print_stdout)]
+    fn remove_stack_cost() {
+        let carried: Vec<_> = (0..45).map(|_| EnderChestInventory::new()).collect();
+        for copy in [true, false] {
+            for inventory in &carried {
+                inventory.set_stack(0, full_box());
+            }
+            let start = std::time::Instant::now();
+            for inventory in &carried {
+                if copy {
+                    let old = inventory.get_stack(0);
+                    inventory.set_stack(0, Stack::EMPTY.clone());
+                    assert!(snapshot(old).is_some());
+                } else {
+                    assert!(remove_stack(inventory, 0).is_some());
+                }
+            }
+            println!("45 boxes, copy={copy}: {:?}", start.elapsed());
+        }
+    }
+}
