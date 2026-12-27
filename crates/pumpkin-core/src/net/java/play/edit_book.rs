@@ -115,6 +115,25 @@ mod tests {
         book_size_and_allowance(&vec![page; count], &BookSizeConfig::default())
     }
 
+    /// A hundred full pages of ordinary Portuguese, a line break on each line, must not get an
+    /// honest writer kicked under the smallest `page_max` our servers use.
+    #[test]
+    fn a_hundred_full_pages_of_portuguese_fit() {
+        let text = "Na última reunião do país, a população decidiu que os impostos vão continuar iguais \
+                    até o fim do mês. Quem não concordar pode votar de novo na próxima eleição, mas \
+                    precisa estar no continente e ter três dias de jogo. O governo também avisou que a \
+                    estrada até a capital está pronta e que ninguém deve construir em cima dela. ";
+        let text: Vec<char> = text.chars().cycle().take(14 * 23).collect();
+        let lines: Vec<String> = text.chunks(23).map(|line| line.iter().collect()).collect();
+        let page = lines.join("\n");
+        let config = BookSizeConfig {
+            page_max: 400,
+            ..Default::default()
+        };
+        let (size, allowed) = book_size_and_allowance(&vec![page.as_str(); 100], &config);
+        assert!(size <= allowed, "{size} > {allowed}");
+    }
+
     #[test]
     fn rejects_full_pages_of_multi_byte_characters() {
         let page = "\u{d55c}".repeat(1024);

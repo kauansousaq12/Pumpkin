@@ -7,7 +7,7 @@ use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
 use std::any::Any;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{array::from_fn, sync::Arc};
 
 use crate::block::entities::BlockEntity;
@@ -30,13 +30,30 @@ pub struct ShulkerBoxBlockEntity {
     animation: AtomicCell<AnimationStatus>,
     progress: AtomicCell<f32>,
     pub position: BlockPos,
-    pub items: RwLock<[ItemStack; Self::INVENTORY_SIZE]>,
+    /// Private, so every change goes through a method that forgets the slot's weight.
+    items: RwLock<[ItemStack; Self::INVENTORY_SIZE]>,
+    /// What each slot weighs for the book limit, zero until asked.
+    weights: [AtomicUsize; Self::INVENTORY_SIZE],
     pub dirty: AtomicBool,
     pub comparator_dirty: AtomicBool,
 
     // Viewer
     pub viewers: ViewerCountTracker,
     pub metadata: super::ContainerMetadata,
+}
+
+impl ShulkerBoxBlockEntity {
+    fn forget_weight(&self, slot: usize) {
+        if let Some(weight) = self.weights.get(slot) {
+            weight.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn forget_weights(&self) {
+        for weight in &self.weights {
+            weight.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 impl BlockEntity for ShulkerBoxBlockEntity {
@@ -55,6 +72,7 @@ impl BlockEntity for ShulkerBoxBlockEntity {
         let mut shulker_box = Self {
             position,
             items: RwLock::new(from_fn(|_| ItemStack::EMPTY.clone())),
+            weights: from_fn(|_| AtomicUsize::new(0)),
             dirty: AtomicBool::new(false),
             comparator_dirty: AtomicBool::new(false),
             animation: AtomicCell::new(AnimationStatus::Closed),
@@ -128,6 +146,7 @@ impl BlockEntity for ShulkerBoxBlockEntity {
                     *target = item.clone();
                 }
             }
+            self.forget_weights();
         }
         self.mark_dirty();
     }
@@ -223,6 +242,7 @@ impl ShulkerBoxBlockEntity {
         Self {
             position,
             items: RwLock::new(from_fn(|_| ItemStack::EMPTY.clone())),
+            weights: from_fn(|_| AtomicUsize::new(0)),
             dirty: AtomicBool::new(false),
             comparator_dirty: AtomicBool::new(false),
             animation: AtomicCell::new(AnimationStatus::Closed),
@@ -355,6 +375,7 @@ impl Inventory for ShulkerBoxBlockEntity {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let removed = std::mem::replace(&mut items[slot], ItemStack::EMPTY.clone());
+        self.forget_weight(slot);
         self.mark_dirty();
         removed
     }
@@ -369,6 +390,7 @@ impl Inventory for ShulkerBoxBlockEntity {
         } else {
             ItemStack::EMPTY.clone()
         };
+        self.forget_weight(slot);
         self.mark_dirty();
         res
     }
@@ -379,11 +401,17 @@ impl Inventory for ShulkerBoxBlockEntity {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         items[slot] = stack;
+        self.forget_weight(slot);
         self.mark_dirty();
     }
 
     fn update_stack(&self, slot: usize, update: &mut dyn FnMut(&mut ItemStack) -> bool) -> bool {
-        pumpkin_inventory::update_locked_stack(&self.items, slot, update)
+        // Forgotten under the write lock, before anyone can weigh the new content.
+        pumpkin_inventory::update_locked_stack(&self.items, slot, &mut |stack| {
+            let changed = update(stack);
+            self.forget_weight(slot);
+            changed
+        })
     }
 
     fn is_valid_slot_for(&self, slot: usize, stack: &ItemStack) -> bool {
@@ -400,7 +428,7 @@ impl Inventory for ShulkerBoxBlockEntity {
             .items
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pumpkin_data::book_cargo::fits(items.as_slice(), slot, stack, limit)
+        pumpkin_data::book_cargo::fits(items.as_slice(), &self.weights, slot, stack, limit)
     }
 
     fn is_sided(&self) -> bool {
@@ -436,6 +464,7 @@ impl Clearable for ShulkerBoxBlockEntity {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         items.fill_with(|| ItemStack::EMPTY.clone());
+        self.forget_weights();
         self.mark_dirty();
     }
 }

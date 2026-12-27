@@ -2,16 +2,17 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 
 use pumpkin_data::{
     book_cargo,
-    data_component_impl::{BundleContentsImpl, WritableBookContentImpl},
+    data_component_impl::{BundleContentsImpl, WritableBookContentImpl, WrittenBookContentImpl},
     dimension::Dimension,
     item::Item,
     item_stack::ItemStack,
 };
 use pumpkin_inventory::{
-    Inventory, generic_container_screen_handler::create_shulker_box, screen_handler::ScreenHandler,
+    Clearable, Inventory, generic_container_screen_handler::create_shulker_box,
+    screen_handler::ScreenHandler,
 };
 use pumpkin_protocol::java::server::play::SlotActionType;
-use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::{math::position::BlockPos, text::TextComponent};
 
 use crate::{
     block::entities::{hopper::HopperBlockEntity, shulker_box::ShulkerBoxBlockEntity},
@@ -118,6 +119,157 @@ async fn a_full_box_refuses_books_and_loses_nothing() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// A slot refusing what a bundle just gave out must give it back, rule or no rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_bundle_keeps_the_book_a_slot_refuses() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    let (player, _peer) = test_support::java_sound_recipient(&server, &world, "keeper")?;
+    let shulker = Arc::new(ShulkerBoxBlockEntity::new(BlockPos::new(0, 64, 0)));
+    for slot in 0..3 {
+        shulker.set_stack(slot, heavy());
+    }
+    let inventory: Arc<dyn Inventory> = shulker.clone();
+    let mut menu = create_shulker_box(1, player.inventory(), inventory.clone(), player.as_ref());
+    let holding = |inner: ItemStack| {
+        let mut stack = ItemStack::new(1, &Item::BUNDLE);
+        stack.set_data_component(BundleContentsImpl::new(vec![inner]));
+        stack
+    };
+    let count = |stack: &ItemStack| {
+        stack
+            .get_data_component::<BundleContentsImpl>()
+            .map_or(0, |contents| contents.items.len())
+    };
+
+    // A book in a bundle, and the same nested in another bundle.
+    for bundle in [holding(heavy()), holding(holding(heavy()))] {
+        *cursor(&menu) = bundle;
+        menu.on_slot_click(5, 1, SlotActionType::Pickup, player.as_ref());
+        assert!(inventory.get_stack(5).is_empty(), "the full box refuses");
+        assert_eq!(count(&cursor(&menu)), 1, "kept in the bundle");
+        assert!(book_cargo::holds_book(&cursor(&menu)));
+    }
+
+    // The helmet slot of the player's own screen takes no book either.
+    let player_menu = player.player_screen_handler.clone();
+    let mut own = player_menu.lock().unwrap_or_else(PoisonError::into_inner);
+    *cursor(&*own) = holding(heavy());
+    own.on_slot_click(5, 1, SlotActionType::Pickup, player.as_ref());
+    assert_eq!(count(&cursor(&*own)), 1, "kept when the armor slot refuses");
+
+    server.shutdown().await;
+    Ok(())
+}
+
+/// Every way of changing a slot must drop its cached weight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_slot_is_weighed_again() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let _server = test_support::server(&folder).await?;
+    let shulker = ShulkerBoxBlockEntity::new(BlockPos::new(0, 64, 0));
+    let full = || {
+        for slot in 0..3 {
+            shulker.set_stack(slot, heavy());
+        }
+        assert!(!shulker.is_valid_slot_for(3, &heavy()), "full");
+    };
+    let room = |why: &str| assert!(shulker.is_valid_slot_for(3, &heavy()), "{why}");
+
+    full();
+    shulker.remove_stack(0);
+    room("remove");
+    full();
+    shulker.remove_stack_specific(0, 1);
+    room("split");
+    full();
+    shulker.set_stack(0, ItemStack::new(1, &Item::DIAMOND));
+    room("set");
+    full();
+    shulker.update_stack(0, &mut |stack| {
+        *stack = ItemStack::EMPTY.clone();
+        true
+    });
+    room("update");
+    full();
+    shulker.clear();
+    room("clear");
+
+    // And the other way: an empty slot that gets a book counts from then on.
+    full();
+    Ok(())
+}
+
+/// Dragging copies over several empty slots asks again at each one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drag_cannot_pass_the_limit() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    let (player, _peer) = test_support::java_sound_recipient(&server, &world, "dragger")?;
+    let shulker = Arc::new(ShulkerBoxBlockEntity::new(BlockPos::new(0, 64, 0)));
+    let inventory: Arc<dyn Inventory> = shulker.clone();
+    let mut menu = create_shulker_box(1, player.inventory(), inventory.clone(), player.as_ref());
+
+    // A stack of eight equal written books, dragged over eight slots.
+    let mut books = ItemStack::new(8, &Item::WRITTEN_BOOK);
+    books.set_data_component(WrittenBookContentImpl {
+        title: "t".to_owned(),
+        author: "a".to_owned(),
+        generation: 0,
+        pages: vec![TextComponent::text("a".repeat(2500)); 12],
+        resolved: true,
+    });
+    *cursor(&menu) = books;
+    menu.on_slot_click(-999, 0, SlotActionType::QuickCraft, player.as_ref());
+    for slot in 0..8 {
+        menu.on_slot_click(slot, 1, SlotActionType::QuickCraft, player.as_ref());
+    }
+    menu.on_slot_click(-999, 2, SlotActionType::QuickCraft, player.as_ref());
+
+    let weight: usize = (0..27)
+        .map(|slot| book_cargo::weight(&inventory.get_stack(slot)))
+        .sum();
+    assert!(weight <= 100 * 1024, "{weight}");
+    let held: u8 = cursor(&menu).item_count;
+    let placed: u8 = (0..27)
+        .map(|slot| inventory.get_stack(slot).item_count)
+        .sum();
+    assert_eq!(held + placed, 8, "nothing lost or doubled");
+
+    server.shutdown().await;
+    Ok(())
+}
+
+/// Not a rule, a number for the review: what 27 heavy items that are no book weigh.
+#[test]
+#[ignore = "prints weights"]
+fn heavy_items_that_are_no_book() {
+    use pumpkin_data::data_component_impl::{CustomNameImpl, LoreImpl};
+    let mut named = ItemStack::new(1, &Item::NETHERITE_SWORD);
+    named.set_data_component(CustomNameImpl {
+        name: TextComponent::text("Espada com um nome bem comprido da loja do servidor"),
+    });
+    named.set_data_component(LoreImpl {
+        lines: vec![
+            TextComponent::text("Uma linha de descrição do nosso item, com acentuação.");
+            10
+        ],
+    });
+    let shulker = ShulkerBoxBlockEntity::new(BlockPos::new(0, 64, 0));
+    for slot in 0..27 {
+        shulker.set_stack(slot, named.clone());
+    }
+    let total: usize = (0..27)
+        .map(|slot| book_cargo::weight(&shulker.get_stack(slot)))
+        .sum();
+    println!(
+        "27 items with a name and ten lore lines: {total} bytes, {} each",
+        total / 27
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_box_filled_before_the_limit_still_empties() -> Result<(), Box<dyn std::error::Error>> {
     let folder = tempfile::tempdir()?;
@@ -201,4 +353,49 @@ async fn ordinary_books_fill_a_box_and_stay_out_of_bundles()
 
     server.shutdown().await;
     Ok(())
+}
+
+/// Not a check, a measure: `cargo test ... book_cargo_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "prints timings"]
+fn book_cargo_cost() {
+    let heavy_box = |books: usize| {
+        let shulker = ShulkerBoxBlockEntity::new(BlockPos::new(0, 64, 0));
+        for slot in 0..books {
+            let mut page = "a".repeat(2500);
+            page.push_str(&slot.to_string());
+            shulker.set_stack(slot, book(if books > 3 { 17 } else { 12 }, &page)); // 24 of 17 pages: 1 MB
+        }
+        shulker
+    };
+    let incoming: Vec<ItemStack> = (0..5)
+        .map(|i| book(12, &format!("{}{i}", "z".repeat(2500))))
+        .collect();
+    book_cargo::LIMIT.store(100 * 1024, std::sync::atomic::Ordering::Relaxed);
+    // What one tick of 20 refused hoppers with 5 books each asks of full boxes.
+    for books in [3, 24] {
+        let boxes: Vec<_> = (0..20).map(|_| heavy_box(books)).collect();
+        for round in 0..2 {
+            let start = std::time::Instant::now();
+            for shulker in &boxes {
+                for stack in &incoming {
+                    for slot in books..27 {
+                        assert!(!shulker.is_valid_slot_for(slot, stack));
+                    }
+                }
+            }
+            println!(
+                "{books} books, 20 hoppers, tick {round}: {:?}",
+                start.elapsed()
+            );
+        }
+        let start = std::time::Instant::now();
+        for slot in books..27 {
+            assert!(!boxes[0].is_valid_slot_for(slot, &incoming[0]));
+        }
+        println!(
+            "{books} books, one refused shift click: {:?}",
+            start.elapsed()
+        );
+    }
 }

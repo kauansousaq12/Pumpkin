@@ -2,9 +2,10 @@
 //! bundles make the saved player data grow without bound.
 //!
 //! With a limit set, a shulker box stops taking books or bundles past that many bytes, and a
-//! bundle takes no book at all. Zero, the default, keeps vanilla behaviour.
+//! bundle takes no book at all. Zero keeps vanilla behaviour; the server configuration sets
+//! 102400 by default.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pumpkin_nbt::tag::NbtTag;
@@ -22,6 +23,19 @@ const BOX_OVERHEAD: usize = 2048;
 
 thread_local! {
     static REFUSED: Cell<bool> = const { Cell::new(false) };
+    /// The last incoming item weighed: one attempt asks every slot of a box about the same item.
+    static INCOMING: RefCell<Option<(ItemStack, usize)>> = const { RefCell::new(None) };
+}
+
+fn incoming_weight(stack: &ItemStack) -> usize {
+    INCOMING.with_borrow_mut(|last| match last {
+        Some((item, weight)) if item.are_items_and_components_equal(stack) => *weight,
+        _ => {
+            let weight = weight(stack);
+            *last = Some((stack.clone(), weight));
+            weight
+        }
+    })
 }
 
 /// Whether something was refused on this thread since the last call.
@@ -88,12 +102,34 @@ pub fn weight(stack: &ItemStack) -> usize {
         .map_or(0, |nbt| tag_weight(&NbtTag::Compound(nbt)))
 }
 
-/// Whether `incoming` may go into `slot` of a box holding `items`.
+/// The weight of a slot of a box, weighed once: `cached` is zero until then, and whoever
+/// changes the slot must set it back to zero.
+fn slot_weight(stack: &ItemStack, cached: &AtomicUsize) -> usize {
+    if stack.is_empty() {
+        return 0;
+    }
+    let known = cached.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let weight = weight(stack);
+    cached.store(weight, Ordering::Relaxed);
+    weight
+}
+
+/// Whether `incoming` may go into `slot` of a box holding `items`, with one cached weight per
+/// slot in `weights`.
 ///
 /// The slot's own content is not counted, as it is replaced, and what is already there is
 /// always accepted: slots ask this before letting part of a stack be taken.
 #[must_use]
-pub fn fits(items: &[ItemStack], slot: usize, incoming: &ItemStack, limit: usize) -> bool {
+pub fn fits(
+    items: &[ItemStack],
+    weights: &[AtomicUsize],
+    slot: usize,
+    incoming: &ItemStack,
+    limit: usize,
+) -> bool {
     if items
         .get(slot)
         .is_some_and(|current| current.are_items_and_components_equal(incoming))
@@ -102,11 +138,14 @@ pub fn fits(items: &[ItemStack], slot: usize, incoming: &ItemStack, limit: usize
     }
     let others: usize = items
         .iter()
+        .zip(weights)
         .enumerate()
         .filter(|(i, _)| *i != slot)
-        .map(|(_, stack)| weight(stack))
+        .map(|(_, (stack, cached))| slot_weight(stack, cached))
         .sum();
-    let fits = others + weight(incoming) + BOX_OVERHEAD <= limit;
+    // A box already past the limit refuses without weighing what comes in.
+    let taken = others + BOX_OVERHEAD;
+    let fits = taken < limit && taken + incoming_weight(incoming) <= limit;
     if !fits {
         REFUSED.set(true);
     }

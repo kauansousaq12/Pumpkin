@@ -803,6 +803,14 @@ impl BundleContentsImpl {
         true
     }
 
+    /// Returns what a slot did not take of an item just extracted. The capacity and book
+    /// rules are not asked: it was inside a moment ago, and refusing it here would delete it.
+    pub fn put_back(&mut self, stack: crate::item_stack::ItemStack) {
+        if !stack.is_empty() {
+            self.items.insert(0, stack);
+        }
+    }
+
     pub fn try_extract(&mut self) -> Option<crate::item_stack::ItemStack> {
         if self.items.is_empty() {
             return None;

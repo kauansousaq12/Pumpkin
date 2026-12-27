@@ -789,6 +789,8 @@ pub struct Player {
     pub watched_section: AtomicCell<Cylindrical>,
     /// The last time the player performed an action (for idle timeout).
     pub last_action_time: AtomicCell<Instant>,
+    /// When the "box full of books" warning was last sent.
+    last_book_warning: AtomicCell<Option<Instant>>,
     /// The ping in millis.
     pub ping: AtomicU32,
     /// The amount of ticks since the player's last attack.
@@ -1152,6 +1154,7 @@ impl Player {
                 NonZero::new(1).unwrap_or(NonZero::<u8>::MIN),
             )),
             last_action_time: AtomicCell::new(std::time::Instant::now()),
+            last_book_warning: AtomicCell::new(None),
             ping: AtomicU32::new(0),
             last_attacked_ticks: AtomicU32::new(0),
             client_loaded: AtomicBool::new(initially_loaded),
@@ -9169,7 +9172,12 @@ impl Player {
                 .java
                 .book_size
                 .container_full_message;
-            if !message.is_empty() {
+            let due = self
+                .last_book_warning
+                .load()
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(1));
+            if due && !message.is_empty() {
+                self.last_book_warning.store(Some(Instant::now()));
                 self.send_system_message_raw(&TextComponent::text(message.clone()), true);
             }
         }
