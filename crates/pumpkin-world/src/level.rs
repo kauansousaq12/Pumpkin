@@ -853,50 +853,62 @@ impl Level {
         self.tick_clock.fetch_add(1, Ordering::Relaxed);
         self.apply_entity_tick_updates(ticks);
 
-        // 1. Process active chunks (random ticks, block entities)
+        // 1. Random ticks. A sample that misses the list of its section reads no block: most
+        // of the time here went waiting on memory for blocks that take no random tick.
+        let mut hits = Vec::new();
         for pos in active_chunks {
-            if let Some(chunk) = self.loaded_chunks.get(pos) {
-                let chunk = chunk.value();
-                let chunk_x_base = chunk.x * 16;
-                let chunk_z_base = chunk.z * 16;
-                let section_count = chunk.section.count;
-
-                // Use the bitmask to skip sections
-                let mask = chunk.section.randomly_ticking_mask.load();
-                if mask.iter().any(|&word| word != 0) {
-                    let sections = chunk
-                        .section
-                        .block_sections
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let min_y = chunk.section.min_y;
-
-                    for i in crate::chunk::iter_random_tick_sections(mask)
-                        .take_while(|&i| i < section_count.min(sections.len()))
-                    {
-                        let y_base = min_y + (i as i32 * 16);
-                        for _ in 0..samples_per_section {
-                            let r = rand::random::<u32>();
-                            let x_offset = (r & 0xF) as usize;
-                            let z_offset = (r >> 8 & 0xF) as usize;
-                            let y_in_section = ((r >> 4) & 0xF) as usize;
-
-                            let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
-                            let tick_block = has_random_ticks(block_state_id);
-                            let tick_fluid = has_random_ticking_fluid(block_state_id);
-                            if tick_block || tick_fluid {
-                                ticks.random_ticks.push(RandomTickSample {
-                                    position: BlockPos::new(
-                                        chunk_x_base + x_offset as i32,
-                                        y_base + y_in_section as i32,
-                                        chunk_z_base + z_offset as i32,
-                                    ),
-                                    tick_block,
-                                    tick_fluid,
-                                });
-                            }
+            let Some(chunk) = self.loaded_chunks.get(pos) else {
+                continue;
+            };
+            let chunk = chunk.value();
+            // Use the bitmask to skip sections
+            let mask = chunk.section.randomly_ticking_mask.load();
+            if mask.iter().all(|&word| word == 0) {
+                continue;
+            }
+            hits.clear();
+            if let Some(cache) = chunk
+                .section
+                .random_tick_sections
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_deref()
+            {
+                for i in
+                    crate::chunk::iter_random_tick_sections(mask).take_while(|&i| i < cache.len())
+                {
+                    for _ in 0..samples_per_section {
+                        let drawn = rand::random::<u32>() & 0xFFF;
+                        if let Some(&index) = cache[i].positions.get(drawn as usize) {
+                            hits.push((i, usize::from(index)));
                         }
                     }
+                }
+            }
+            if hits.is_empty() {
+                continue;
+            }
+            // Read after the list's lock is gone: writers take the blocks first.
+            let sections = chunk
+                .section
+                .block_sections
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(i, index) in &hits {
+                let (x, z, y) = (index & 0xF, index >> 4 & 0xF, index >> 8);
+                let block_state_id = sections[i].get(x, y, z);
+                let tick_block = has_random_ticks(block_state_id);
+                let tick_fluid = has_random_ticking_fluid(block_state_id);
+                if tick_block || tick_fluid {
+                    ticks.random_ticks.push(RandomTickSample {
+                        position: BlockPos::new(
+                            chunk.x * 16 + x as i32,
+                            chunk.section.min_y + (i as i32 * 16) + y as i32,
+                            chunk.z * 16 + z as i32,
+                        ),
+                        tick_block,
+                        tick_fluid,
+                    });
                 }
             }
         }
@@ -2279,7 +2291,13 @@ mod tests {
         level.get_tick_data(&mut ticks, &active, 3);
 
         let full = |tick: &&RandomTickSample| {
-            let y = tick.position.0.y - level.loaded_chunks.get(&Vector2::new(0, 0)).unwrap().section.min_y;
+            let y = tick.position.0.y
+                - level
+                    .loaded_chunks
+                    .get(&Vector2::new(0, 0))
+                    .unwrap()
+                    .section
+                    .min_y;
             (64..80).contains(&y)
         };
         let chunks: Vec<_> = ticks
