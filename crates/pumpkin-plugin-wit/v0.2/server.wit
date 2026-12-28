@@ -3,6 +3,7 @@
 interface server {
     use advancement.{advancement-info};
     use common.{game-mode};
+    use common.{position};
     use datapack.{datapack-info};
     use enchantments.{custom-enchantment};
     use permission.{permission};
@@ -49,6 +50,20 @@ interface server {
         name: string,
         level: permission-level,
         bypasses-player-limit: bool,
+    }
+
+    /// Where an online player is, without a handle to them.
+    @since(version = 0.2.1)
+    record player-snapshot {
+        uuid: uuid,
+        /// The id of the world the player is in, as `world.get-id` gives it. The three dimensions of
+        /// a world share it: `dimension` tells them apart.
+        %world: string,
+        /// As `world.get-dimension` gives it.
+        dimension: string,
+        position: position,
+        health: f32,
+        gamemode: game-mode,
     }
 
     /// Represents a banned player entry in the ban list.
@@ -186,6 +201,10 @@ interface server {
         get-tps: func() -> f64;
         /// Returns a list of all online players across all worlds.
         get-all-players: func() -> list<player>;
+        /// Where every online player is, in one call. For work that looks at everyone many times a
+        /// second: one call per player and per field would hold the plugin much longer.
+        @since(version = 0.2.1)
+        get-player-snapshots: func() -> list<player-snapshot>;
         /// Searches for a player by their exact name.
         get-player-by-name: func(name: string) -> option<player>;
         /// Searches for a player by their UUID string.
