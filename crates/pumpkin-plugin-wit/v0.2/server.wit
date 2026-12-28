@@ -51,6 +51,13 @@ interface server {
         bypasses-player-limit: bool,
     }
 
+    /// Time one plugin has held a thread since it was loaded.
+    record plugin-time {
+        name: string,
+        nanos: u64,
+        calls: u64,
+    }
+
     /// Represents a banned player entry in the ban list.
     record banned-player-entry {
         uuid: uuid,
@@ -184,6 +191,10 @@ interface server {
         /// Returns the effective Ticks Per Second (TPS).
         /// Ideal value is 20.0.
         get-tps: func() -> f64;
+        /// Returns the total time each plugin has held a thread since it was loaded, waiting not
+        /// included. Much of it happens outside the tick, so it is not a share of the MSPT and the sum
+        /// can exceed it. A reload starts that plugin over. Native plugins are not listed.
+        get-plugin-times: func() -> list<plugin-time>;
         /// Returns a list of all online players across all worlds.
         get-all-players: func() -> list<player>;
         /// Searches for a player by their exact name.

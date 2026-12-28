@@ -2,6 +2,7 @@ mod driver;
 mod guest_scope;
 mod jobs;
 mod native_export;
+mod usage;
 
 use std::{
     future::Future,
@@ -33,9 +34,11 @@ use crate::{
     policy::{LegacySyncReentry, StorePolicy},
 };
 
+use self::usage::{Timed, UsageCounter};
 pub use self::{
     guest_scope::{LegacyGuestScope, StoreDataMut},
     jobs::StoreFuture,
+    usage::StoreUsage,
 };
 
 const STORE_QUEUE_CAPACITY: usize = 64;
@@ -49,6 +52,7 @@ struct StoreShared<T, P> {
     lifecycle: Arc<Lifecycle>,
     reentry: Arc<ReentryState>,
     policy: P,
+    usage: Arc<UsageCounter>,
 }
 
 /// Cloneable submission and observation capability for one Wasmtime Store.
@@ -77,6 +81,12 @@ where
     #[must_use]
     pub fn driver_join(&self) -> DriverJoin {
         self.shared.lifecycle.subscribe()
+    }
+
+    /// What this Store's plugin has used since it was loaded.
+    #[must_use]
+    pub fn usage(&self) -> StoreUsage {
+        self.shared.usage.read()
     }
 
     /// Queues a short synchronous operation on the Store data. Once accepted,
@@ -282,6 +292,7 @@ where
             .await
             .map_err(|_| self.terminal_error("Wasm plugin store driver is not running"))?;
         permit.send(StoreMessage::GuestCall(job));
+        self.shared.usage.add_call();
         drop(send_guard);
 
         self.receive_result(receiver, "Wasm plugin guest call did not complete")
@@ -380,11 +391,13 @@ where
             lifecycle: Arc::clone(&lifecycle),
             reentry: Arc::new(ReentryState::new()),
             policy,
+            usage: Arc::default(),
         });
         let (ready_sender, ready) = oneshot::channel();
         let policy_name = P::NAME;
         let reentry = Arc::clone(&shared.reentry);
         store.task_group_hook(reentry.task_group_hook());
+        let usage = Arc::clone(&shared.usage);
         let task_guard = DriverTaskGuard::new(Arc::clone(&lifecycle), accepting);
 
         tracing::debug!(
@@ -393,20 +406,23 @@ where
         );
 
         spawner
-            .spawn(Box::pin(driver_scope(reentry, async move {
-                let mut task_guard = task_guard;
-                run_concurrent_driver(
-                    store,
-                    receiver,
-                    accessor_receiver,
-                    control_receiver,
-                    Arc::clone(&task_guard.lifecycle),
-                    ready_sender,
-                    policy_name,
-                )
-                .await;
-                task_guard.disarm();
-            })))
+            .spawn(Box::pin(Timed::new(
+                driver_scope(reentry, async move {
+                    let mut task_guard = task_guard;
+                    run_concurrent_driver(
+                        store,
+                        receiver,
+                        accessor_receiver,
+                        control_receiver,
+                        Arc::clone(&task_guard.lifecycle),
+                        ready_sender,
+                        policy_name,
+                    )
+                    .await;
+                    task_guard.disarm();
+                }),
+                usage,
+            )))
             .map_err(|error| {
                 let error = Arc::new(DriverError::new(format!(
                     "Failed to spawn Wasm plugin store driver: {error}"

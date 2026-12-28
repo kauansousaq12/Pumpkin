@@ -1,6 +1,8 @@
 use std::{any::Any, sync::Arc};
 use thiserror::Error;
 
+use crate::watch::CallWatch;
+
 use crate::{concurrent_store::LegacyStore, scheduler::TaskScheduler};
 
 #[derive(Error, Debug)]
@@ -214,6 +216,8 @@ pub struct WasmPlugin {
     pub binding_language: Option<String>,
     pub store: LegacyStore,
     pub task_scheduler: Arc<TaskScheduler>,
+    /// Reports calls that take long or do not return.
+    pub calls: Arc<CallWatch>,
 }
 
 impl WasmPlugin {

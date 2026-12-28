@@ -80,6 +80,16 @@ enum QueuedEventInner {
 }
 
 impl QueuedEvent {
+    /// The event's name, while dispatch still holds it.
+    #[must_use]
+    pub fn name(&self) -> Option<&'static str> {
+        let payload = match &self.0 {
+            QueuedEventInner::ReadOnly(guard) => guard.payload(),
+            QueuedEventInner::ReadWrite(guard) => guard.payload(),
+        };
+        payload.map(Payload::get_name)
+    }
+
     /// Borrows a live event of the requested type for one synchronous host accessor.
     ///
     /// Returns `None` if the type differs or dispatch has reclaimed the payload.
@@ -283,6 +293,15 @@ fn insert_handler(handlers: &mut Vec<Arc<dyn DynEventHandler>>, handler: Arc<dyn
     // `EventPriority` derives `Highest < Lowest`, so the list is sorted descending.
     let index = handlers.partition_point(|h| h.get_priority() >= handler.get_priority());
     handlers.insert(index, handler);
+}
+
+/// What one plugin has used since it was loaded, see [`PluginManager::plugin_usage`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginUsage {
+    /// Time the plugin held a thread, inside the tick or not.
+    pub busy: Duration,
+    /// Calls into the plugin: events, tasks, commands.
+    pub calls: u64,
 }
 
 /// Plugin loading state
@@ -2088,6 +2107,19 @@ impl PluginManager {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         plugins.iter().map(|p| p.metadata.clone()).collect()
+    }
+
+    /// The usage of every loaded plugin that counts it, by name.
+    #[must_use]
+    pub fn plugin_usage(&self) -> Vec<(String, PluginUsage)> {
+        let plugins = self
+            .plugins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plugins
+            .iter()
+            .filter_map(|p| Some((p.metadata.name.clone(), p.instance.as_ref()?.usage()?)))
+            .collect()
     }
 
     /// Every plugin file the manager knows about: running, unloaded, failed or without a loader.

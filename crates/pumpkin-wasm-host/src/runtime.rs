@@ -10,6 +10,7 @@ use crate::{
     scheduler::TaskScheduler,
     signature,
     state::PluginHostState,
+    watch::CallWatch,
 };
 use pumpkin_core::plugin::{Context, PluginMetadata, cache::calculate_hash_for_bytes, permissions};
 use pumpkin_plugin_runtime::RuntimeSpawner;
@@ -177,6 +178,7 @@ impl PluginRuntime {
             binding_language,
             store,
             task_scheduler: Arc::clone(&self.task_scheduler),
+            calls: CallWatch::watched(),
         });
         let weak_plugin = Arc::downgrade(&wasm_plugin);
         wasm_plugin
@@ -264,6 +266,7 @@ pub async fn init_native_plugin<P: AsRef<Path>>(
             binding_language: Some("native-wit".to_string()),
             store,
             task_scheduler,
+            calls: CallWatch::watched(),
         });
         let weak_plugin = Arc::downgrade(&wasm_plugin);
         wasm_plugin
@@ -529,11 +532,14 @@ pub async fn on_load(
     let server = context.server.clone();
     let name = metadata.name.clone();
 
+    wasm_plugin.calls.set_name(&name);
+    let calls = Arc::clone(&wasm_plugin.calls);
     let plugin_instance = wasm_plugin.plugin_instance.clone();
     wasm_plugin
         .store
         .call_guest(move |mut guest| {
             Box::pin(async move {
+                let _call = calls.start("on_load");
                 guest.with(|mut store| {
                     if let Some(mb) = max_memory_mb {
                         let limit_bytes = (mb as usize).saturating_mul(1024 * 1024);
@@ -572,11 +578,13 @@ pub async fn on_unload(
         plugin.task_scheduler.disable_plugin(&plugin);
     }
 
+    let calls = Arc::clone(&wasm_plugin.calls);
     let plugin_instance = wasm_plugin.plugin_instance.clone();
     wasm_plugin
         .store
         .shutdown(move |mut guest| {
             Box::pin(async move {
+                let _call = calls.start("on_unload");
                 let plugin = guest_exports::<crate::Plugin>(&plugin_instance)?;
                 let context_res = guest.with(|mut store| store.data_mut().add_context(context))?;
                 // The guest owns the context once lowered, including its destruction.
@@ -595,10 +603,12 @@ pub async fn handle_ipc_message(
     let message = message.to_owned();
     let plugin_instance = wasm_plugin.plugin_instance.clone();
 
+    let calls = Arc::clone(&wasm_plugin.calls);
     wasm_plugin
         .store
         .call_guest(move |mut context| {
             Box::pin(async move {
+                let _call = calls.start("an IPC message");
                 let plugin = guest_exports::<crate::Plugin>(&plugin_instance)?;
                 plugin
                     .call_handle_ipc_message(&mut context, sender, message)

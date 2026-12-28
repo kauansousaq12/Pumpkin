@@ -58,11 +58,13 @@ impl CommandCallbacks for WasmPlugin {
         let plugin = Arc::clone(&self);
         let runtime = server.runtime.clone();
 
+        let calls = std::sync::Arc::clone(&plugin.calls);
         tokio::task::block_in_place(|| {
             runtime.block_on(async {
                 self.store
                     .call_guest(move |mut guest| {
                         Box::pin(async move {
+                            let _call = calls.start("a command");
                             let (sender_resource, server_resource, args_resource) =
                                 guest.with(|mut store| {
                                     let sender_resource = store.data_mut().add(sender)?;
@@ -135,6 +137,7 @@ impl CommandCallbacks for WasmPlugin {
         let plugin = Arc::clone(&self);
         let runtime = server.runtime.clone();
 
+        let calls = std::sync::Arc::clone(&plugin.calls);
         // The console asks for suggestions from its own thread, outside Tokio
         tokio::task::block_in_place(|| {
             runtime.block_on(async {
@@ -142,6 +145,7 @@ impl CommandCallbacks for WasmPlugin {
                     .store
                     .call_guest(move |mut guest| {
                         Box::pin(async move {
+                            let _call = calls.start("command suggestions");
                             let (sender_resource, server_resource) = guest.with(|mut store| {
                                 let sender_resource = store.data_mut().add(sender)?;
                                 let server_resource = match store.data_mut().add(server) {

@@ -1,6 +1,7 @@
 use super::unload::Registrations;
 use super::*;
 use crate::plugin::api::PluginFuture;
+use crate::plugin::server::server_tick_end::ServerTickEndEvent;
 use crate::test_support::TestServer;
 
 type Hook = Box<dyn Fn(Arc<Context>) -> PluginFuture<'static, Result<(), String>> + Send + Sync>;
@@ -21,6 +22,10 @@ struct Hooks {
 struct TestPlugin(Arc<Hooks>);
 
 impl Plugin for TestPlugin {
+    fn usage(&self) -> Option<PluginUsage> {
+        Some(TEST_USAGE)
+    }
+
     fn on_load(&self, context: Arc<Context>) -> PluginFuture<'_, Result<(), String>> {
         (self.0.on_load)(context)
     }
@@ -1419,4 +1424,61 @@ fn handlers_run_from_lowest_to_highest_priority() {
             "ro-highest",
         ]
     );
+}
+
+/// A slow end-of-tick handler is part of the cycle that MSPT reports, and the pace stays 20 TPS.
+#[test]
+fn mspt_includes_the_end_of_tick_handlers() {
+    struct Slow;
+    impl EventRwHandler<ServerTickEndEvent> for Slow {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            _event: &'a mut ServerTickEndEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async { std::thread::sleep(Duration::from_millis(30)) })
+        }
+    }
+
+    let server = test_server(Arc::new(TestLoader::default()));
+    server
+        .plugin_manager
+        .register_blocking(Arc::new(Slow), EventPriority::Normal, None);
+    let ticker = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || crate::server::ticker::Ticker::run(&server))
+    };
+    std::thread::sleep(Duration::from_secs(3));
+    let ticks = server.tick_count.load(std::sync::atomic::Ordering::Relaxed);
+    let mspt = server.get_mspt();
+    server.stop_token.cancel();
+    ticker.join().expect("ticker thread");
+
+    assert!(mspt >= 30.0, "mspt {mspt}");
+    assert!((45..=62).contains(&ticks), "{ticks} ticks in 3 s");
+}
+
+const TEST_USAGE: PluginUsage = PluginUsage {
+    busy: Duration::from_nanos(7),
+    calls: 1,
+};
+
+#[test]
+fn plugin_usage_lists_only_what_is_loaded_now() {
+    let loader = Arc::new(TestLoader::default());
+    let path = loader.add("counted", ok(), ok());
+    let server = test_server(Arc::clone(&loader));
+    server.runtime.block_on(async {
+        let manager = &server.plugin_manager;
+        assert!(manager.plugin_usage().is_empty());
+        for _ in 0..2 {
+            assert!(manager.try_load_plugin(&server, &path).await.is_ok());
+            assert_eq!(
+                manager.plugin_usage(),
+                [("counted".to_string(), TEST_USAGE)]
+            );
+            assert!(manager.unload_plugin("counted").await.is_ok());
+            assert!(manager.plugin_usage().is_empty());
+        }
+    });
 }
