@@ -322,10 +322,47 @@ impl ChunkEntityData {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct RandomTickSectionCache {
     pub random_ticking_block_count: u16,
     pub random_ticking_fluid_count: u16,
+    /// [`block_index`] of every block that takes random ticks, in no order. A random tick
+    /// draws one of the 4096 indices of the section and reads a block only when it falls in
+    /// this list, as Paper does.
+    pub positions: Vec<u16>,
+}
+
+/// Where a block sits in its section, from 0 to 4095.
+#[must_use]
+pub const fn block_index(x: usize, y: usize, z: usize) -> u16 {
+    (y << 8 | z << 4 | x) as u16
+}
+
+fn takes_random_ticks(state: BlockStateId) -> bool {
+    has_random_ticks(state) || has_random_ticking_fluid(state)
+}
+
+impl RandomTickSectionCache {
+    /// The block at `index` changed from `old` to `new`.
+    fn replace(&mut self, index: u16, old: BlockStateId, new: BlockStateId) {
+        let blocks = &mut self.random_ticking_block_count;
+        *blocks = blocks
+            .saturating_sub(u16::from(has_random_ticks(old)))
+            .saturating_add(u16::from(has_random_ticks(new)));
+        let fluids = &mut self.random_ticking_fluid_count;
+        *fluids = fluids
+            .saturating_sub(u16::from(has_random_ticking_fluid(old)))
+            .saturating_add(u16::from(has_random_ticking_fluid(new)));
+        match (takes_random_ticks(old), takes_random_ticks(new)) {
+            (false, true) => self.positions.push(index),
+            (true, false) => {
+                if let Some(at) = self.positions.iter().position(|&held| held == index) {
+                    self.positions.swap_remove(at);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl RandomTickSectionCache {
@@ -638,9 +675,22 @@ impl ChunkSections {
                     }
                     has_ticks = true;
                 }
+                let mut positions = Vec::new();
+                if random_ticking_block_count > 0 || random_ticking_fluid_count > 0 {
+                    for y in 0..BlockPalette::SIZE {
+                        for z in 0..BlockPalette::SIZE {
+                            for x in 0..BlockPalette::SIZE {
+                                if takes_random_ticks(section.get(x, y, z)) {
+                                    positions.push(block_index(x, y, z));
+                                }
+                            }
+                        }
+                    }
+                }
                 RandomTickSectionCache {
                     random_ticking_block_count,
                     random_ticking_fluid_count,
+                    positions,
                 }
             })
             .collect::<Vec<_>>()
@@ -885,27 +935,11 @@ impl ChunkSections {
 
             if let Some(random_tick_sections) = random_tick_sections_guard.as_mut() {
                 let random_tick_cache = &mut random_tick_sections[section_index];
-                if has_random_ticks(replaced_block_state_id) {
-                    random_tick_cache.random_ticking_block_count = random_tick_cache
-                        .random_ticking_block_count
-                        .saturating_sub(1);
-                }
-                if has_random_ticking_fluid(replaced_block_state_id) {
-                    random_tick_cache.random_ticking_fluid_count = random_tick_cache
-                        .random_ticking_fluid_count
-                        .saturating_sub(1);
-                }
-
-                if has_random_ticks(block_state_id) {
-                    random_tick_cache.random_ticking_block_count = random_tick_cache
-                        .random_ticking_block_count
-                        .saturating_add(1);
-                }
-                if has_random_ticking_fluid(block_state_id) {
-                    random_tick_cache.random_ticking_fluid_count = random_tick_cache
-                        .random_ticking_fluid_count
-                        .saturating_add(1);
-                }
+                random_tick_cache.replace(
+                    block_index(relative_x, relative_y, relative_z),
+                    replaced_block_state_id,
+                    block_state_id,
+                );
 
                 // Update the bitmask
                 self.randomly_ticking_mask
@@ -1127,26 +1161,11 @@ impl ChunkData {
 
                     if let Some(random_tick_sections) = random_tick_sections_guard.as_mut() {
                         let random_tick_cache = &mut random_tick_sections[section_index];
-                        if has_random_ticks(replaced_id) {
-                            random_tick_cache.random_ticking_block_count = random_tick_cache
-                                .random_ticking_block_count
-                                .saturating_sub(1);
-                        }
-                        if has_random_ticking_fluid(replaced_id) {
-                            random_tick_cache.random_ticking_fluid_count = random_tick_cache
-                                .random_ticking_fluid_count
-                                .saturating_sub(1);
-                        }
-                        if has_random_ticks(new_state_id) {
-                            random_tick_cache.random_ticking_block_count = random_tick_cache
-                                .random_ticking_block_count
-                                .saturating_add(1);
-                        }
-                        if has_random_ticking_fluid(new_state_id) {
-                            random_tick_cache.random_ticking_fluid_count = random_tick_cache
-                                .random_ticking_fluid_count
-                                .saturating_add(1);
-                        }
+                        random_tick_cache.replace(
+                            block_index(rel_x, sub_y, rel_z),
+                            replaced_id,
+                            new_state_id,
+                        );
 
                         self.section
                             .randomly_ticking_mask
@@ -1436,6 +1455,71 @@ mod tests {
             let cache = cache.as_ref().unwrap();
             assert!(cache[0].random_ticking_fluid_count > 0);
             assert!(cache[0].is_randomly_ticking());
+        }
+    }
+
+    /// Thousands of random writes, one by one and in batches, leave the counts, the list of
+    /// positions and the mask equal to what a count from scratch gives.
+    #[test]
+    fn random_tick_positions_follow_every_write() {
+        use super::ChunkData;
+        let chunk = ChunkData::empty(0, 0);
+        let states = [
+            Block::AIR,
+            Block::STONE,
+            Block::GRASS_BLOCK,
+            Block::WHEAT,
+            Block::LAVA,
+            Block::OAK_LEAVES,
+        ]
+        .map(|block| block.default_state.id);
+        let mut seed = 0x5eedu64;
+        let mut random = move |below: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % below
+        };
+        let min_y = chunk.section.min_y;
+        for round in 0..200 {
+            // A small box, so that writes land on each other.
+            let update = |random: &mut dyn FnMut(usize) -> usize| {
+                let (x, y, z) = (random(6), random(48), random(6));
+                (x, min_y + y as i32, z, states[random(states.len())])
+            };
+            for _ in 0..30 {
+                let (x, y, z, state) = update(&mut random);
+                chunk.section.set_block_absolute_y(x, y, z, state);
+            }
+            let batch: Vec<_> = (0..30).map(|_| update(&mut random)).collect();
+            chunk.set_blocks_batch(batch);
+
+            let (expected, mask) = ChunkSections::build_random_tick_sections_cache(
+                &chunk.section.block_sections.read().unwrap(),
+            );
+            let expected = expected.unwrap();
+            let live = chunk.section.random_tick_sections.read().unwrap();
+            for (i, (live, expected)) in live.as_ref().unwrap().iter().zip(&expected).enumerate() {
+                let mut positions = live.positions.clone();
+                positions.sort_unstable();
+                assert_eq!(positions, expected.positions, "round {round}, section {i}");
+                assert_eq!(
+                    (
+                        live.random_ticking_block_count,
+                        live.random_ticking_fluid_count
+                    ),
+                    (
+                        expected.random_ticking_block_count,
+                        expected.random_ticking_fluid_count
+                    ),
+                    "round {round}, section {i}"
+                );
+            }
+            assert_eq!(
+                chunk.section.randomly_ticking_mask.load(),
+                mask,
+                "round {round}"
+            );
         }
     }
 

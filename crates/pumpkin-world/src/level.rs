@@ -853,50 +853,62 @@ impl Level {
         self.tick_clock.fetch_add(1, Ordering::Relaxed);
         self.apply_entity_tick_updates(ticks);
 
-        // 1. Process active chunks (random ticks, block entities)
+        // 1. Random ticks. A sample that misses the list of its section reads no block: most
+        // of the time here went waiting on memory for blocks that take no random tick.
+        let mut hits = Vec::new();
         for pos in active_chunks {
-            if let Some(chunk) = self.loaded_chunks.get(pos) {
-                let chunk = chunk.value();
-                let chunk_x_base = chunk.x * 16;
-                let chunk_z_base = chunk.z * 16;
-                let section_count = chunk.section.count;
-
-                // Use the bitmask to skip sections
-                let mask = chunk.section.randomly_ticking_mask.load();
-                if mask.iter().any(|&word| word != 0) {
-                    let sections = chunk
-                        .section
-                        .block_sections
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let min_y = chunk.section.min_y;
-
-                    for i in crate::chunk::iter_random_tick_sections(mask)
-                        .take_while(|&i| i < section_count.min(sections.len()))
-                    {
-                        let y_base = min_y + (i as i32 * 16);
-                        for _ in 0..samples_per_section {
-                            let r = rand::random::<u32>();
-                            let x_offset = (r & 0xF) as usize;
-                            let z_offset = (r >> 8 & 0xF) as usize;
-                            let y_in_section = ((r >> 4) & 0xF) as usize;
-
-                            let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
-                            let tick_block = has_random_ticks(block_state_id);
-                            let tick_fluid = has_random_ticking_fluid(block_state_id);
-                            if tick_block || tick_fluid {
-                                ticks.random_ticks.push(RandomTickSample {
-                                    position: BlockPos::new(
-                                        chunk_x_base + x_offset as i32,
-                                        y_base + y_in_section as i32,
-                                        chunk_z_base + z_offset as i32,
-                                    ),
-                                    tick_block,
-                                    tick_fluid,
-                                });
-                            }
+            let Some(chunk) = self.loaded_chunks.get(pos) else {
+                continue;
+            };
+            let chunk = chunk.value();
+            // Use the bitmask to skip sections
+            let mask = chunk.section.randomly_ticking_mask.load();
+            if mask.iter().all(|&word| word == 0) {
+                continue;
+            }
+            hits.clear();
+            if let Some(cache) = chunk
+                .section
+                .random_tick_sections
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_deref()
+            {
+                for i in
+                    crate::chunk::iter_random_tick_sections(mask).take_while(|&i| i < cache.len())
+                {
+                    for _ in 0..samples_per_section {
+                        let drawn = rand::random::<u32>() & 0xFFF;
+                        if let Some(&index) = cache[i].positions.get(drawn as usize) {
+                            hits.push((i, usize::from(index)));
                         }
                     }
+                }
+            }
+            if hits.is_empty() {
+                continue;
+            }
+            // Read after the list's lock is gone: writers take the blocks first.
+            let sections = chunk
+                .section
+                .block_sections
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(i, index) in &hits {
+                let (x, z, y) = (index & 0xF, index >> 4 & 0xF, index >> 8);
+                let block_state_id = sections[i].get(x, y, z);
+                let tick_block = has_random_ticks(block_state_id);
+                let tick_fluid = has_random_ticking_fluid(block_state_id);
+                if tick_block || tick_fluid {
+                    ticks.random_ticks.push(RandomTickSample {
+                        position: BlockPos::new(
+                            chunk.x * 16 + x as i32,
+                            chunk.section.min_y + (i as i32 * 16) + y as i32,
+                            chunk.z * 16 + z as i32,
+                        ),
+                        tick_block,
+                        tick_fluid,
+                    });
                 }
             }
         }
@@ -2234,6 +2246,88 @@ mod tests {
             set_entities_live(&level, pos, true);
         }
         level
+    }
+
+    /// `count` chunks, each with four sections that have random ticks: grass with one stone
+    /// block in the first, so the section is read, and one grass block in the other three.
+    fn random_tick_level(folder: &TempDir, count: i32) -> (Arc<Level>, FxHashSet<Vector2<i32>>) {
+        let level = tick_test_level(folder, &[]);
+        let grass = pumpkin_data::Block::GRASS_BLOCK.default_state.id;
+        let side = count.isqrt().max(1);
+        let mut active = FxHashSet::default();
+        for i in 0..count {
+            let pos = Vector2::new(i % side, i / side);
+            let chunk = ChunkData::empty_sync(pos.x, pos.y);
+            for section in 0..4 {
+                chunk
+                    .section
+                    .set_block_no_heightmap_update(3, section * 16 + 3, 3, grass);
+            }
+            level.loaded_chunks.insert(pos, chunk);
+            active.insert(pos);
+        }
+        (level, active)
+    }
+
+    #[tokio::test]
+    async fn random_ticks_sample_every_chunk_in_the_order_of_the_set() {
+        let folder = TempDir::new().unwrap();
+        let (level, active) = random_tick_level(&folder, 300);
+        // Every block of one section of each chunk ticks, so each sample there counts.
+        let grass = pumpkin_data::Block::GRASS_BLOCK.default_state.id;
+        for pos in &active {
+            let chunk = level.loaded_chunks.get(pos).unwrap().value().clone();
+            for x in 0..16 {
+                for y in 0..16 {
+                    for z in 0..16 {
+                        chunk
+                            .section
+                            .set_block_no_heightmap_update(x, 64 + y, z, grass);
+                    }
+                }
+            }
+        }
+        let mut ticks = TickData::default();
+        level.get_tick_data(&mut ticks, &active, 3);
+
+        let full = |tick: &&RandomTickSample| {
+            let y = tick.position.0.y
+                - level
+                    .loaded_chunks
+                    .get(&Vector2::new(0, 0))
+                    .unwrap()
+                    .section
+                    .min_y;
+            (64..80).contains(&y)
+        };
+        let chunks: Vec<_> = ticks
+            .random_ticks
+            .iter()
+            .filter(full)
+            .map(|tick| tick.position.chunk_position())
+            .collect();
+        let expected: Vec<_> = active.iter().flat_map(|&pos| [pos; 3]).collect();
+        assert_eq!(chunks, expected);
+        level.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark, run with --release --ignored --nocapture"]
+    #[expect(clippy::print_stderr, reason = "the benchmark reports its timings")]
+    async fn random_tick_bench() {
+        let folder = TempDir::new().unwrap();
+        let (level, active) = random_tick_level(&folder, 12_800);
+        let mut ticks = TickData::default();
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            level.get_tick_data(&mut ticks, &active, 3);
+        }
+        eprintln!(
+            "[random-tick-bench] {} chunks: {:.2} ms/tick",
+            active.len(),
+            started.elapsed().as_secs_f64() * 10.0
+        );
+        level.shutdown().await;
     }
 
     /// Fluids only tick once the eight chunks around theirs are loaded.
